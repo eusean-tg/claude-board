@@ -383,9 +383,9 @@ fn ensure_task_worktree(
     working_dir: &str,
     project: &projects::Project,
     db: &DbPool,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
     if project.auto_branch.unwrap_or(1) == 0 {
-        return (working_dir.to_string(), None);
+        return Ok((working_dir.to_string(), None));
     }
 
     let git_hidden = |args: &[&str], dir: &str| -> std::io::Result<std::process::Output> {
@@ -407,7 +407,9 @@ fn ensure_task_worktree(
 
     // Check if we're in a git repo
     if !git_ok(&["rev-parse", "--is-inside-work-tree"], working_dir) {
-        return (working_dir.to_string(), None);
+        return Err(format!(
+            "task repository is not a Git work tree: {working_dir}"
+        ));
     }
 
     let is_revision = task.revision_count.unwrap_or(0) > 0;
@@ -419,8 +421,9 @@ fn ensure_task_worktree(
     };
     let branch_name = sanitize_branch_name(&task.branch_name.clone().unwrap_or_else(|| {
         format!(
-            "{}/{}",
+            "{}/task-{}-{}",
             task.task_type.as_deref().unwrap_or("feature"),
+            task.id,
             slug
         )
     }));
@@ -448,7 +451,7 @@ fn ensure_task_worktree(
     if is_revision {
         if let Some(wt_dir) = existing_task_worktree(task.id, working_dir) {
             tasks::update_branch(db, task.id, &branch_name);
-            return (wt_dir, Some(branch_name));
+            return Ok((wt_dir, Some(branch_name)));
         }
     }
 
@@ -518,20 +521,39 @@ fn ensure_task_worktree(
             worktree_str,
             branch_name
         );
-        (worktree_str, Some(branch_name))
-    } else {
-        // Fallback: use main working dir with branch checkout (legacy behavior)
-        log::warn!(
-            "Failed to create worktree for task {}, falling back to shared working dir",
-            task.id
+        let _ = crate::db::git_resources::upsert(
+            db,
+            task.project_id,
+            task.primary_root_id,
+            Some(task.id),
+            crate::db::task_groups::for_task(db, task.id).map(|group| group.id),
+            "task",
+            &branch_name,
+            base,
+            Some(&worktree_str),
+            "active",
+            None,
         );
-        if branch_exists {
-            let _ = git_hidden(&["checkout", &branch_name], working_dir);
-        } else if !git_ok(&["checkout", "-b", &branch_name, base], working_dir) {
-            let _ = git_hidden(&["checkout", "-b", &branch_name], working_dir);
-        }
-        tasks::update_branch(db, task.id, &branch_name);
-        (working_dir.to_string(), Some(branch_name))
+        Ok((worktree_str, Some(branch_name)))
+    } else {
+        let message = format!(
+            "could not create isolated worktree for task {} on branch {} from {}",
+            task.id, branch_name, base
+        );
+        let _ = crate::db::git_resources::upsert(
+            db,
+            task.project_id,
+            task.primary_root_id,
+            Some(task.id),
+            crate::db::task_groups::for_task(db, task.id).map(|group| group.id),
+            "task",
+            &branch_name,
+            base,
+            Some(&worktree_str),
+            "failed",
+            Some(&message),
+        );
+        Err(message)
     }
 }
 
@@ -567,6 +589,10 @@ fn cleanup_task_worktree(task_id: i64, working_dir: &str) {
         prune.output().ok();
 
         log::info!("Cleaned up worktree for task {} at {}", task_id, wt);
+        let db = db::get_db();
+        if let Some(resource) = crate::db::git_resources::for_task(&db, task_id) {
+            crate::db::git_resources::set_status(&db, resource.id, "removed", None);
+        }
     }
 }
 
@@ -854,6 +880,84 @@ fn merge_task_branch(branch: &str, base: &str, working_dir: &str) -> Result<(), 
     }
 }
 
+/// Rebase a task branch onto `base`, then fast-forward `base` to it.
+///
+/// The feature branch is checked out only in an isolated worktree. The shared
+/// checkout is used solely for the final fast-forward and is restored afterwards.
+pub fn rebase_branch_into_base(
+    task_id: i64,
+    branch: &str,
+    base: &str,
+    working_dir: &str,
+    known_worktree: Option<&str>,
+) -> Result<(), String> {
+    let lock = repo_lock(working_dir);
+    let _guard = lock.lock();
+    if !branch_ref_exists(branch, working_dir) {
+        return Err(format!("branch {branch} does not exist"));
+    }
+    if !working_tree_is_clean(working_dir) {
+        return Err("the repository checkout has uncommitted changes".into());
+    }
+
+    let temp = Path::new(working_dir)
+        .join(".worktrees")
+        .join(format!("integrate-task-{task_id}"));
+    let existing = known_worktree.filter(|path| Path::new(path).exists());
+    let worktree = existing
+        .map(str::to_string)
+        .unwrap_or_else(|| temp.to_string_lossy().to_string());
+    let created_temp = existing.is_none();
+    let git_in = |dir: &str, args: &[&str]| -> Result<(), String> {
+        let output = crate::child_env::command("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        }
+    };
+
+    if created_temp {
+        std::fs::create_dir_all(temp.parent().unwrap()).map_err(|e| e.to_string())?;
+        git_in(working_dir, &["worktree", "add", &worktree, branch])?;
+    }
+    if !working_tree_is_clean(&worktree) {
+        if created_temp {
+            let _ = git_in(working_dir, &["worktree", "remove", "--force", &worktree]);
+        }
+        return Err("the task worktree has uncommitted changes".into());
+    }
+    if let Err(error) = git_in(&worktree, &["rebase", base]) {
+        let _ = git_in(&worktree, &["rebase", "--abort"]);
+        if created_temp {
+            let _ = git_in(working_dir, &["worktree", "remove", "--force", &worktree]);
+        }
+        return Err(format!("rebase stopped: {error}"));
+    }
+
+    let started_on = current_branch(working_dir);
+    if started_on.as_deref() != Some(base) {
+        if let Err(error) = git_in(working_dir, &["checkout", "--quiet", base]) {
+            if created_temp {
+                let _ = git_in(working_dir, &["worktree", "remove", "--force", &worktree]);
+            }
+            return Err(format!("could not check out {base}: {error}"));
+        }
+    }
+    let landed = git_in(working_dir, &["merge", "--ff-only", branch]);
+    if let Some(original) = started_on.filter(|original| original != base) {
+        let _ = git_in(working_dir, &["checkout", "--quiet", &original]);
+    }
+    if created_temp {
+        let _ = git_in(working_dir, &["worktree", "remove", "--force", &worktree]);
+    }
+    landed
+}
+
 /// Land a group's trunk on its base branch, if the task that just finished was the
 /// one the group exists to deliver and every member has been approved.
 ///
@@ -920,6 +1024,14 @@ pub fn finish_group_if_complete(
     };
     if let Err(e) = crate::db::task_groups::finish(db, group.id, status) {
         log::error!("could not close group {}: {}", group.id, e);
+    }
+    if let Some(resource) = crate::db::git_resources::for_group(db, group.id) {
+        let resource_status = match &outcome {
+            BranchCleanup::Merged { .. } => "merged",
+            BranchCleanup::KeptGroupTrunk { .. } => "ready",
+            _ => "failed",
+        };
+        crate::db::git_resources::set_status(db, resource.id, resource_status, None);
     }
     Some(outcome)
 }
@@ -2765,17 +2877,38 @@ fn start_inner(
 
     // Create isolated worktree (or just branch) BEFORE building prompt so branch name is included in instructions
     let mut task_clone = task.clone();
-    let (effective_dir, branch_opt) = if resume.is_some() {
+    let isolation = if resume.is_some() {
         // A resume continues work that is already on disk. ensure_task_worktree
         // would remove the worktree and build a clean one whenever its in-memory
         // record is missing, which is always the case after a restart — and a
         // task blocked overnight is answered in a different process.
-        (
+        Ok((
             resolve_resume_dir(task_id, working_dir),
             task.branch_name.clone(),
-        )
+        ))
     } else {
         ensure_task_worktree(task, working_dir, project, &db)
+    };
+    let (effective_dir, branch_opt) = match isolation {
+        Ok(value) => value,
+        Err(message) => {
+            STARTING_TASKS.lock().remove(&task_id);
+            tasks::update_status(&db, task_id, TaskStatus::Backlog.as_str());
+            tasks::add_log(
+                &db,
+                task_id,
+                &format!("Start refused: {message}"),
+                "error",
+                None,
+            );
+            app.emit(
+                "task:error",
+                serde_json::json!({"taskId": task_id, "error": message}),
+            )
+            .ok();
+            log::error!("Task {} start refused: {}", task_id, message);
+            return false;
+        }
     };
     if let Some(branch) = branch_opt {
         task_clone.branch_name = Some(branch);
@@ -3841,6 +3974,48 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn isolation_failure_never_falls_back_to_the_shared_checkout() {
+        let dir = std::env::temp_dir().join(format!("cb-runner-not-git-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = ensure_task_worktree(
+            &task_json(900, 0),
+            &dir.to_string_lossy(),
+            &project_json("main"),
+            &test_db(),
+        );
+        assert!(result.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn guarded_rebase_fast_forwards_base_and_restores_the_checkout() {
+        let root = repo("guarded-rebase");
+        commit_on(&root, "feature/task-901-change", "change.txt");
+
+        rebase_branch_into_base(
+            901,
+            "feature/task-901-change",
+            "main",
+            &root.to_string_lossy(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            current_branch(&root.to_string_lossy()).as_deref(),
+            Some("main")
+        );
+        assert!(root.join("change.txt").exists());
+        assert!(branch_is_merged_into(
+            "feature/task-901-change",
+            "main",
+            &root.to_string_lossy()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// Inserts the project and task rows the group tables have foreign keys on.
     fn seed_rows(db: &DbPool, task_id: i64) {
         let conn = db.lock();
@@ -3880,7 +4055,7 @@ mod tests {
         crate::db::task_groups::create(&db, 1, "trunk/feature/g", "main", 50, &[50]).unwrap();
 
         let (effective_dir, branch) =
-            ensure_task_worktree(&task_json(50, 0), &dir, &project_json("main"), &db);
+            ensure_task_worktree(&task_json(50, 0), &dir, &project_json("main"), &db).unwrap();
 
         assert!(
             Path::new(&effective_dir).join("dep.txt").exists(),
@@ -3901,7 +4076,7 @@ mod tests {
         seed_rows(&db, 51);
 
         let (effective_dir, _) =
-            ensure_task_worktree(&task_json(51, 0), &dir, &project_json("main"), &db);
+            ensure_task_worktree(&task_json(51, 0), &dir, &project_json("main"), &db).unwrap();
 
         // Picking up an unrelated group's trunk would drag its work into this task.
         assert!(!Path::new(&effective_dir).join("other.txt").exists());
@@ -3921,7 +4096,7 @@ mod tests {
             .unwrap();
 
         let (effective_dir, branch) =
-            ensure_task_worktree(&task_json(52, 0), &dir, &project_json("main"), &db);
+            ensure_task_worktree(&task_json(52, 0), &dir, &project_json("main"), &db).unwrap();
 
         // Falling back to the base is what keeps this working; branching from a ref
         // that is gone drops the task into the shared working directory instead.
@@ -3943,7 +4118,7 @@ mod tests {
         crate::db::task_groups::create(&db, 1, "trunk/feature/r", "main", 53, &[53]).unwrap();
 
         let (effective_dir, _) =
-            ensure_task_worktree(&task_json(53, 1), &dir, &project_json("main"), &db);
+            ensure_task_worktree(&task_json(53, 1), &dir, &project_json("main"), &db).unwrap();
 
         // Group membership must not reintroduce the rebuild that destroys work: a
         // revision continues where it left off, trunk or no trunk.
@@ -5054,7 +5229,8 @@ mod tests {
             &root.to_string_lossy(),
             &project_json("main"),
             &db,
-        );
+        )
+        .unwrap();
 
         assert_eq!(dir, wt.to_string_lossy(), "the worktree must be reused");
         assert!(
@@ -5076,10 +5252,11 @@ mod tests {
             &root.to_string_lossy(),
             &project_json("main"),
             &db,
-        );
+        )
+        .unwrap();
 
         assert!(dir.contains("task-47"), "got {dir}");
-        assert_eq!(branch.as_deref(), Some("feature/add-auth"));
+        assert_eq!(branch.as_deref(), Some("feature/task-47-add-auth"));
         std::fs::remove_dir_all(&root).ok();
     }
 

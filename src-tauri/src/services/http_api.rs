@@ -36,8 +36,22 @@ pub(crate) fn router() -> Router {
         .route("/api/projects", get(list_projects))
         .route("/api/projects/summary", get(projects_summary))
         .route("/api/projects/{id}", get(get_project))
-        .route("/api/projects/{id}/roots", get(workspace_roots).put(update_workspace_roots))
+        .route(
+            "/api/projects/{id}/roots",
+            get(workspace_roots).put(update_workspace_roots),
+        )
         .route("/api/projects/{id}/memory", get(project_memory))
+        .route("/api/projects/{id}/git-resources", get(git_resources))
+        .route("/api/tasks/{id}/pull-request", post(create_task_pr))
+        .route("/api/tasks/{id}/rebase-main", post(rebase_task_main))
+        .route(
+            "/api/git-resources/{id}/pull-request",
+            post(create_resource_pr),
+        )
+        .route(
+            "/api/git-resources/{id}/rebase-main",
+            post(rebase_resource_main),
+        )
         // Tasks
         .route(
             "/api/projects/{project_id}/tasks",
@@ -96,12 +110,50 @@ async fn workspace_roots(Path(id): Path<i64>) -> Json<serde_json::Value> {
     Json(to_json(&workspaces::list_roots(&db, id)))
 }
 
-#[derive(Deserialize)]
-struct UpdateRootsBody { roots: Vec<workspaces::WorkspaceRootInput> }
+async fn git_resources(Path(id): Path<i64>) -> Json<serde_json::Value> {
+    Json(to_json(&db::git_resources::list(&db::get_db(), id)))
+}
 
-async fn update_workspace_roots(Path(id): Path<i64>, Json(body): Json<UpdateRootsBody>) -> impl IntoResponse {
+fn command_response(result: Result<serde_json::Value, String>) -> impl IntoResponse {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_task_pr(Path(id): Path<i64>) -> impl IntoResponse {
+    command_response(crate::commands::git_resources::create_task_pr(id))
+}
+
+async fn rebase_task_main(Path(id): Path<i64>) -> impl IntoResponse {
+    command_response(crate::commands::git_resources::rebase_task_into_main(id))
+}
+
+async fn create_resource_pr(Path(id): Path<i64>) -> impl IntoResponse {
+    command_response(crate::commands::git_resources::create_git_resource_pr(id))
+}
+
+async fn rebase_resource_main(Path(id): Path<i64>) -> impl IntoResponse {
+    command_response(crate::commands::git_resources::rebase_git_resource_into_main(id))
+}
+
+#[derive(Deserialize)]
+struct UpdateRootsBody {
+    roots: Vec<workspaces::WorkspaceRootInput>,
+}
+
+async fn update_workspace_roots(
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateRootsBody>,
+) -> impl IntoResponse {
     let db = db::get_db();
-    let Some(project) = projects::get_by_id(&db, id) else { return StatusCode::NOT_FOUND.into_response(); };
+    let Some(project) = projects::get_by_id(&db, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     match workspaces::replace_roots(&db, id, &body.roots, &project.working_dir) {
         Ok(roots) => Json(to_json(&roots)).into_response(),
         Err(_) => StatusCode::BAD_REQUEST.into_response(),
@@ -109,10 +161,19 @@ async fn update_workspace_roots(Path(id): Path<i64>, Json(body): Json<UpdateRoot
 }
 
 #[derive(Deserialize)]
-struct LimitQuery { limit: Option<i64> }
+struct LimitQuery {
+    limit: Option<i64>,
+}
 
-async fn project_memory(Path(id): Path<i64>, Query(query): Query<LimitQuery>) -> Json<serde_json::Value> {
-    Json(to_json(&workspaces::list_memory(&db::get_db(), id, query.limit.unwrap_or(50).clamp(1, 200))))
+async fn project_memory(
+    Path(id): Path<i64>,
+    Query(query): Query<LimitQuery>,
+) -> Json<serde_json::Value> {
+    Json(to_json(&workspaces::list_memory(
+        &db::get_db(),
+        id,
+        query.limit.unwrap_or(50).clamp(1, 200),
+    )))
 }
 
 async fn list_tasks(Path(project_id): Path<i64>) -> Json<serde_json::Value> {
@@ -152,7 +213,12 @@ async fn create_task(
         None,
         body.tags.as_deref(),
     );
-    if let Err(e) = workspaces::set_task_roots(&db, id, body.primary_root_id, body.reference_root_ids.as_deref().unwrap_or(&[])) {
+    if let Err(e) = workspaces::set_task_roots(
+        &db,
+        id,
+        body.primary_root_id,
+        body.reference_root_ids.as_deref().unwrap_or(&[]),
+    ) {
         log::error!("set task roots via HTTP: {}", e);
     }
     // Link as sub-task if parent_task_id provided
@@ -223,8 +289,15 @@ async fn update_task(Path(id): Path<i64>, Json(body): Json<UpdateTaskBody>) -> i
         body.tags.as_deref().or(task.tags.as_deref()),
     );
     if body.primary_root_id.is_some() || body.reference_root_ids.is_some() {
-        let references = body.reference_root_ids.unwrap_or_else(|| workspaces::task_reference_ids(&db, id));
-        let _ = workspaces::set_task_roots(&db, id, body.primary_root_id.or(task.primary_root_id), &references);
+        let references = body
+            .reference_root_ids
+            .unwrap_or_else(|| workspaces::task_reference_ids(&db, id));
+        let _ = workspaces::set_task_roots(
+            &db,
+            id,
+            body.primary_root_id.or(task.primary_root_id),
+            &references,
+        );
     }
     match tasks::get_by_id(&db, id) {
         Some(updated) => Json(to_json(&updated)).into_response(),

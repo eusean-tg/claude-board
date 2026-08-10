@@ -171,7 +171,9 @@ pub fn update_task(
             &db,
             id,
             primary_root_id.or(task.primary_root_id),
-            reference_root_ids.as_deref().unwrap_or(&db::workspaces::task_reference_ids(&db, id)),
+            reference_root_ids
+                .as_deref()
+                .unwrap_or(&db::workspaces::task_reference_ids(&db, id)),
         )?;
     }
     let mut updated = tq::get_for_ui(&db, id).ok_or("Failed to retrieve updated task")?;
@@ -324,6 +326,16 @@ pub fn start_task_with_prerequisites(
             "groupId": group_id,
             "queued": queued,
             "trunkBranch": trunk,
+        })),
+        ChainStart::Partitioned { groups, queued } => Ok(serde_json::json!({
+            "groupId": null,
+            "queued": queued,
+            "trunkBranch": null,
+            "integrations": groups.into_iter().map(|(group_id, trunk, root_id)| serde_json::json!({
+                "groupId": group_id,
+                "trunkBranch": trunk,
+                "rootId": root_id,
+            })).collect::<Vec<_>>(),
         })),
         // Only the person who clicked needs telling; the queue skips these quietly.
         ChainStart::Claimed(claimed) => Err(format!(
@@ -727,13 +739,7 @@ pub(crate) fn change_status_inner(
     if to == TaskStatus::InProgress && from != TaskStatus::InProgress {
         let project = pq::get_by_id(&db, task.project_id).ok_or("Project not found")?;
         let task_working_dir = db::workspaces::task_working_dir(&db, &updated, &project);
-        if !runner::start(
-            &updated,
-            app.clone(),
-            &task_working_dir,
-            &project,
-            mcp_port,
-        ) {
+        if !runner::start(&updated, app.clone(), &task_working_dir, &project, mcp_port) {
             log::error!(
                 "Failed to start runner for task {}, reverting status to {}",
                 id,
@@ -792,9 +798,7 @@ fn execute_done_side_effects(db: &crate::db::DbPool, app: &AppHandle, id: i64, t
         let cleanup = runner::cleanup_task_branch(&after_pr, &project_root, &project, db);
         runner::report_task_branch_outcome(cleanup, id, db, app);
         // Approving the group's target task is what lands its trunk on the base.
-        if let Some(landed) =
-            runner::finish_group_if_complete(db, id, &project_root, &project)
-        {
+        if let Some(landed) = runner::finish_group_if_complete(db, id, &project_root, &project) {
             runner::report_branch_cleanup(landed, id, db, app);
         }
 
@@ -879,13 +883,7 @@ pub fn restart_task(app: AppHandle, id: i64, mcp_port: u16) -> Result<tq::Task, 
     let updated = tq::get_by_id(&db, id).ok_or("Task not found after restart")?;
     let project = pq::get_by_id(&db, task.project_id).ok_or("Project not found")?;
     let task_working_dir = db::workspaces::task_working_dir(&db, &updated, &project);
-    runner::start(
-        &updated,
-        app.clone(),
-        &task_working_dir,
-        &project,
-        mcp_port,
-    );
+    runner::start(&updated, app.clone(), &task_working_dir, &project, mcp_port);
     if let Ok(mut val) = serde_json::to_value(&updated) {
         if let Some(obj) = val.as_object_mut() {
             obj.insert("is_running".into(), serde_json::Value::Bool(true));
@@ -929,13 +927,7 @@ pub fn request_changes(
     let updated = tq::get_by_id(&db, id).ok_or("Task not found")?;
     let project = pq::get_by_id(&db, task.project_id).ok_or("Project not found")?;
     let task_working_dir = db::workspaces::task_working_dir(&db, &updated, &project);
-    runner::start(
-        &updated,
-        app.clone(),
-        &task_working_dir,
-        &project,
-        mcp_port,
-    );
+    runner::start(&updated, app.clone(), &task_working_dir, &project, mcp_port);
     activity::add(
         &db,
         task.project_id,

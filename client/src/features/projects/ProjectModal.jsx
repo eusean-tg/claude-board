@@ -84,6 +84,7 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
     label: 'Primary',
     is_primary: true,
     access_mode: 'write',
+    max_concurrent: 0,
   }]);
   const [memoryEntries, setMemoryEntries] = useState([]);
   const [icon, setIcon] = useState(project?.icon || 'marble');
@@ -240,6 +241,7 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
           isPrimary: !!root.is_primary,
           accessMode: root.is_primary ? 'write' : (root.access_mode || 'read'),
           sortOrder: index,
+          maxConcurrent: Math.max(0, Number(root.max_concurrent) || 0),
         })),
         icon,
         iconSeed,
@@ -443,15 +445,29 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
                                   {root.access_mode === 'write' ? 'Writable' : 'Read only'}
                                 </button>
                               )}
+                              {root.access_mode === 'write' && (
+                                <label className="ml-auto flex items-center gap-1.5 text-[11px] text-surface-500">
+                                  Parallel limit
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max="32"
+                                    value={root.max_concurrent || 0}
+                                    onChange={(e) => updateWorkspaceRoot(index, { max_concurrent: Math.max(0, Number(e.target.value) || 0) })}
+                                    className="input-field w-16 py-1 text-xs"
+                                    title="0 inherits the project concurrency limit"
+                                  />
+                                </label>
+                              )}
                               {!root.is_primary && (
-                                <button type="button" onClick={() => setWorkspaceRoots((roots) => roots.filter((_, rootIndex) => rootIndex !== index))} className="ml-auto p-1 text-surface-600 hover:text-red-400">
+                                <button type="button" onClick={() => setWorkspaceRoots((roots) => roots.filter((_, rootIndex) => rootIndex !== index))} className="p-1 text-surface-600 hover:text-red-400">
                                   <Trash2 size={13} />
                                 </button>
                               )}
                             </div>
                           </div>
                         ))}
-                        <button type="button" onClick={() => setWorkspaceRoots((roots) => [...roots, { id: null, path: '', label: '', is_primary: false, access_mode: 'read' }])} className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-dashed border-surface-700 text-xs text-surface-400 hover:text-surface-200 hover:border-surface-600">
+                        <button type="button" onClick={() => setWorkspaceRoots((roots) => [...roots, { id: null, path: '', label: '', is_primary: false, access_mode: 'read', max_concurrent: 0 }])} className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-dashed border-surface-700 text-xs text-surface-400 hover:text-surface-200 hover:border-surface-600">
                           <Plus size={13} /> Add repository
                         </button>
                       </div>

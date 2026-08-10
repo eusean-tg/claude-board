@@ -441,18 +441,32 @@ pub fn approve_plan(
 
     let mut created = Vec::new();
     let workspace_roots = db::workspaces::list_roots(&db, project_id);
-    let default_root_id = workspace_roots.iter().find(|root| root.is_primary).or_else(|| workspace_roots.first()).map(|root| root.id);
+    let default_root_id = workspace_roots
+        .iter()
+        .find(|root| root.is_primary)
+        .or_else(|| workspace_roots.first())
+        .map(|root| root.id);
     let resolve_root = |value: Option<&serde_json::Value>| -> Option<i64> {
         let value = value?;
         if let Some(id) = value.as_i64() {
-            return workspace_roots.iter().any(|root| root.id == id).then_some(id);
+            return workspace_roots
+                .iter()
+                .any(|root| root.id == id)
+                .then_some(id);
         }
         let requested = value.as_str()?.trim();
-        workspace_roots.iter().find(|root| {
-            root.label.eq_ignore_ascii_case(requested)
-                || root.path == requested
-                || std::path::Path::new(&root.path).file_name().and_then(|name| name.to_str()).map(|name| name.eq_ignore_ascii_case(requested)).unwrap_or(false)
-        }).map(|root| root.id)
+        workspace_roots
+            .iter()
+            .find(|root| {
+                root.label.eq_ignore_ascii_case(requested)
+                    || root.path == requested
+                    || std::path::Path::new(&root.path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(|name| name.eq_ignore_ascii_case(requested))
+                        .unwrap_or(false)
+            })
+            .map(|root| root.id)
     };
     for t in &tasks {
         // Merge plan tag with any proposal-level tags
@@ -486,9 +500,16 @@ pub fn approve_plan(
             Some(&tags_json),
         );
         let primary_root_id = resolve_root(t.get("repository")).or(default_root_id);
-        let reference_root_ids: Vec<i64> = t.get("reference_repositories")
+        let reference_root_ids: Vec<i64> = t
+            .get("reference_repositories")
             .and_then(|value| value.as_array())
-            .map(|values| values.iter().filter_map(|value| resolve_root(Some(value))).filter(|id| Some(*id) != primary_root_id).collect())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| resolve_root(Some(value)))
+                    .filter(|id| Some(*id) != primary_root_id)
+                    .collect()
+            })
             .unwrap_or_default();
         db::workspaces::set_task_roots(&db, id, primary_root_id, &reference_root_ids)?;
         if let Some(task) = tq::get_by_id(&db, id) {

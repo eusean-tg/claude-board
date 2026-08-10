@@ -239,7 +239,11 @@ pub fn update_project(
     if let Some(ref roots) = workspace_roots {
         db::workspaces::replace_roots(&db, id, roots, &project.working_dir)?;
     } else {
-        db::workspaces::ensure_legacy_root(&db, id, working_dir.as_deref().unwrap_or(&project.working_dir));
+        db::workspaces::ensure_legacy_root(
+            &db,
+            id,
+            working_dir.as_deref().unwrap_or(&project.working_dir),
+        );
     }
 
     if auto_queue.is_some() || max_concurrent.is_some() {

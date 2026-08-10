@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileDiff,
+  GitMerge,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { getDiffLineClass } from './taskDetailHelpers';
@@ -20,21 +21,64 @@ export function TaskGitTab({ d, detail, task, hasGit }) {
   const [showFullDiff, setShowFullDiff] = useState(false);
   const [fullDiff, setFullDiff] = useState(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [prUrl, setPrUrl] = useState(d.pr_url || null);
+  const [gitAction, setGitAction] = useState(null);
+  const [gitMessage, setGitMessage] = useState(null);
+  const branch = d.branch_name || task?.branch_name;
+
+  const createPr = async () => {
+    setGitAction('pr'); setGitMessage(null);
+    try {
+      const result = await api.createTaskPr(task.id);
+      setPrUrl(result.url);
+      setGitMessage({ type: 'success', text: `Pull request created on ${result.provider || 'remote'}.` });
+    } catch (error) {
+      setGitMessage({ type: 'error', text: error.message });
+    } finally { setGitAction(null); }
+  };
+
+  const rebaseIntoMain = async () => {
+    if (!window.confirm(`Rebase ${branch} onto the project base branch and fast-forward the base branch? This changes the local base branch.`)) return;
+    setGitAction('rebase'); setGitMessage(null);
+    try {
+      const result = await api.rebaseTaskIntoMain(task.id);
+      setGitMessage({ type: 'success', text: `${result.branch} was rebased and ${result.base} was fast-forwarded.` });
+    } catch (error) {
+      setGitMessage({ type: 'error', text: error.message });
+    } finally { setGitAction(null); }
+  };
 
   return (
     <div className="space-y-4">
       {/* Pull Request */}
-      {d.pr_url && (
+      {prUrl && (
         <a
-          href={d.pr_url}
+          href={prUrl}
           target="_blank"
           rel="noopener noreferrer"
           className="flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-lg px-3 py-2.5 text-sm text-purple-300 hover:bg-purple-500/15 transition-colors"
         >
           <GitPullRequest size={14} />
-          <span className="truncate">{d.pr_url}</span>
+          <span className="truncate">{prUrl}</span>
           <ExternalLink size={12} className="flex-shrink-0 ml-auto" />
         </a>
+      )}
+
+      {branch && (
+        <div className="rounded-lg border border-surface-800 bg-surface-900/50 p-3 space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <code className="text-[11px] text-surface-400 truncate">{branch}</code>
+            <div className="flex gap-2 shrink-0">
+              <button onClick={createPr} disabled={!!gitAction || !!prUrl} className="flex items-center gap-1.5 rounded-md bg-purple-500/15 px-2.5 py-1.5 text-xs text-purple-300 hover:bg-purple-500/25 disabled:opacity-40">
+                <GitPullRequest size={13} /> {gitAction === 'pr' ? 'Creating…' : prUrl ? 'PR created' : 'Create PR'}
+              </button>
+              <button onClick={rebaseIntoMain} disabled={!!gitAction} className="flex items-center gap-1.5 rounded-md bg-emerald-500/15 px-2.5 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40">
+                <GitMerge size={13} /> {gitAction === 'rebase' ? 'Rebasing…' : 'Rebase into main'}
+              </button>
+            </div>
+          </div>
+          {gitMessage && <p className={`text-[11px] ${gitMessage.type === 'error' ? 'text-red-400' : 'text-emerald-400'}`}>{gitMessage.text}</p>}
+        </div>
       )}
 
       {/* Commits */}

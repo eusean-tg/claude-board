@@ -115,6 +115,23 @@ pub fn create_trunk_branch(working_dir: &str, trunk: &str, base: &str) -> Result
     }
 }
 
+fn abort_partition_provisioning(db: &DbPool, groups: &[(i64, String, Option<i64>)], reason: &str) {
+    for (group_id, _, _) in groups {
+        if let Some(resource) = crate::db::git_resources::for_group(db, *group_id) {
+            crate::db::git_resources::set_status(db, resource.id, "failed", Some(reason));
+        }
+        if let Err(error) =
+            crate::db::task_groups::finish(db, *group_id, crate::db::task_groups::STATUS_FAILED)
+        {
+            log::error!(
+                "could not release partially provisioned group {}: {}",
+                group_id,
+                error
+            );
+        }
+    }
+}
+
 /// What a chain start did.
 pub enum ChainStart {
     /// No group was needed — the task's prerequisites were already met, so one branch
@@ -125,6 +142,12 @@ pub enum ChainStart {
         group_id: i64,
         queued: Vec<i64>,
         trunk: String,
+    },
+    /// A cross-repository graph becomes one integration run per repository. The DAG
+    /// still orders all tasks, but no Git branch is ever shared across repositories.
+    Partitioned {
+        groups: Vec<(i64, String, Option<i64>)>,
+        queued: Vec<i64>,
     },
     /// Some members belong to a live run already. Nothing was changed.
     Claimed(Vec<i64>),
@@ -211,27 +234,105 @@ pub fn start_chain(
         }
     }
 
-    let trunk = trunk_branch_name(&task);
     let base = project
         .pr_base_branch
         .clone()
         .unwrap_or_else(|| "main".into());
-    create_trunk_branch(&project.working_dir, &trunk, &base)?;
+    let mut partitions = std::collections::BTreeMap::<Option<i64>, Vec<tasks::Task>>::new();
+    for member in waves.into_iter().flatten() {
+        partitions
+            .entry(member.primary_root_id)
+            .or_default()
+            .push(member);
+    }
 
-    let group_id =
-        crate::db::task_groups::create(db, task.project_id, &trunk, &base, task_id, &member_ids)
-            .map_err(|e| e.to_string())?;
+    let multi_repo = partitions.len() > 1;
+    let mut groups = Vec::new();
+    for (root_id, members) in partitions {
+        let local_target = members.last().ok_or("empty repository partition")?;
+        let local_ids: Vec<i64> = members.iter().map(|member| member.id).collect();
+        let local_dir = crate::db::workspaces::task_working_dir(db, local_target, &project);
+        let trunk = trunk_branch_name(local_target);
+        if let Err(error) = create_trunk_branch(&local_dir, &trunk, &base) {
+            let _ = crate::db::git_resources::upsert(
+                db,
+                task.project_id,
+                root_id,
+                None,
+                None,
+                "integration",
+                &trunk,
+                &base,
+                None,
+                "failed",
+                Some(&error),
+            );
+            abort_partition_provisioning(db, &groups, &error);
+            return Err(error);
+        }
+        let group_id = match crate::db::task_groups::create_for_root(
+            db,
+            task.project_id,
+            root_id,
+            &trunk,
+            &base,
+            local_target.id,
+            &local_ids,
+        ) {
+            Ok(group_id) => group_id,
+            Err(error) => {
+                let error = error.to_string();
+                let _ = crate::db::git_resources::upsert(
+                    db,
+                    task.project_id,
+                    root_id,
+                    None,
+                    None,
+                    "integration",
+                    &trunk,
+                    &base,
+                    None,
+                    "failed",
+                    Some(&error),
+                );
+                abort_partition_provisioning(db, &groups, &error);
+                return Err(error);
+            }
+        };
+        let _ = crate::db::git_resources::upsert(
+            db,
+            task.project_id,
+            root_id,
+            None,
+            Some(group_id),
+            "integration",
+            &trunk,
+            &base,
+            None,
+            "active",
+            None,
+        );
+        groups.push((group_id, trunk, root_id));
+    }
 
     prepare_members(db, &member_ids);
-    // Scoped to this group and not gated on auto_queue: a chain that has been started
-    // has to reach its end, and auto_queue governs starting work nobody asked for.
-    crate::services::queue::start_group_members(db, app, task.project_id, group_id);
+    for (group_id, _, _) in &groups {
+        crate::services::queue::start_group_members(db, app, task.project_id, *group_id);
+    }
 
-    Ok(ChainStart::Grouped {
-        group_id,
-        queued: member_ids,
-        trunk,
-    })
+    if multi_repo {
+        Ok(ChainStart::Partitioned {
+            groups,
+            queued: member_ids,
+        })
+    } else {
+        let (group_id, trunk, _) = groups.into_iter().next().ok_or("no integration group")?;
+        Ok(ChainStart::Grouped {
+            group_id,
+            queued: member_ids,
+            trunk,
+        })
+    }
 }
 
 #[cfg(test)]

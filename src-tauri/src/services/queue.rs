@@ -62,10 +62,12 @@ pub fn startup_recovery(app: &AppHandle) {
                                 None,
                             );
                             let mcp_port = config::load_from_handle(&app_test).port;
+                            let working_dir =
+                                db::workspaces::task_working_dir(&db, &task, &project);
                             runner::start_test(
                                 &task,
                                 app_test.clone(),
-                                &project.working_dir,
+                                &working_dir,
                                 &project,
                                 mcp_port,
                             );
@@ -188,6 +190,27 @@ fn start_a_chain(db: &DbPool, app: &AppHandle, project_id: i64, mcp_port: u16) -
                 );
                 return true;
             }
+            Ok(orchestration::ChainStart::Partitioned { groups, queued }) => {
+                log::info!(
+                    "auto-queue started {} repository integration runs over {} task(s), for {}",
+                    groups.len(),
+                    queued.len(),
+                    target.title
+                );
+                activity::add(
+                    db,
+                    project_id,
+                    Some(target.id),
+                    "run_started",
+                    &format!(
+                        "Cross-repository dependency run started in {} integrations for {}",
+                        groups.len(),
+                        target.title
+                    ),
+                    None,
+                );
+                return true;
+            }
             // Its prerequisites are spoken for by another run, or by one that stopped.
             Ok(orchestration::ChainStart::Claimed(_)) => continue,
             // Reachable only if the target's own prerequisites became met between the
@@ -264,6 +287,16 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
         None => ready,
     };
 
+    let roots = db::workspaces::list_roots(db, project_id);
+    let mut running_by_root = std::collections::HashMap::<Option<i64>, usize>::new();
+    for running_task in all_tasks.iter().filter(|t| {
+        t.status.as_deref() == Some(TaskStatus::InProgress.as_str())
+            && (runner::is_running(t.id) || runner::is_starting(t.id))
+    }) {
+        *running_by_root
+            .entry(running_task.primary_root_id)
+            .or_default() += 1;
+    }
     let mut started = 0;
 
     for task in &ready {
@@ -271,6 +304,20 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
             break;
         }
         if runner::is_running(task.id) || runner::is_starting(task.id) {
+            continue;
+        }
+        let root_limit = task
+            .primary_root_id
+            .and_then(|id| roots.iter().find(|root| root.id == id))
+            .map(|root| root.max_concurrent)
+            .filter(|limit| *limit > 0)
+            .unwrap_or(max_conc as i64) as usize;
+        if running_by_root
+            .get(&task.primary_root_id)
+            .copied()
+            .unwrap_or(0)
+            >= root_limit
+        {
             continue;
         }
 
@@ -292,13 +339,8 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
                 continue;
             }
         };
-        runner::start(
-            &updated,
-            app.clone(),
-            &project.working_dir,
-            &project,
-            mcp_port,
-        );
+        let working_dir = db::workspaces::task_working_dir(db, &updated, &project);
+        runner::start(&updated, app.clone(), &working_dir, &project, mcp_port);
         activity::add(
             db,
             project_id,
@@ -328,6 +370,7 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
             app.emit("task:updated", &val).ok();
         }
         started += 1;
+        *running_by_root.entry(task.primary_root_id).or_default() += 1;
     }
 }
 
@@ -396,6 +439,16 @@ pub fn on_task_completed(db: &DbPool, app: &AppHandle, project_id: i64, task_id:
     // whether or not the project has auto-queue on.
     if let Some(group) = crate::db::task_groups::for_task(db, task_id) {
         start_group_members(db, app, project_id, group.id);
+    }
+    // A completed task can unblock a child in a different repository group. Carry
+    // those explicit runs forward even when project auto-queue is disabled.
+    let mut downstream_groups = std::collections::HashSet::new();
+    for child_id in dependencies::get_child_ids(db, task_id) {
+        if let Some(group) = crate::db::task_groups::for_task(db, child_id) {
+            if downstream_groups.insert(group.id) {
+                start_group_members(db, app, project_id, group.id);
+            }
+        }
     }
     start_next_queued(db, app, project_id);
 }

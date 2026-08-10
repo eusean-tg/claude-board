@@ -70,6 +70,11 @@ export const api = {
   getWorkspaceRoots: (projectId) => call('get_workspace_roots', 'GET', `/api/projects/${projectId}/roots`, { projectId }),
   setWorkspaceRoots: (projectId, roots) => call('set_workspace_roots', 'PUT', `/api/projects/${projectId}/roots`, { projectId, roots }, { roots }),
   getProjectMemory: (projectId, limit = 50) => call('get_project_memory', 'GET', `/api/projects/${projectId}/memory?limit=${limit}`, { projectId, limit }),
+  getGitResources: (projectId) => call('get_git_resources', 'GET', `/api/projects/${projectId}/git-resources`, { projectId }),
+  createTaskPr: (taskId) => call('create_task_pr', 'POST', `/api/tasks/${taskId}/pull-request`, { taskId }),
+  rebaseTaskIntoMain: (taskId) => call('rebase_task_into_main', 'POST', `/api/tasks/${taskId}/rebase-main`, { taskId }),
+  createGitResourcePr: (resourceId) => call('create_git_resource_pr', 'POST', `/api/git-resources/${resourceId}/pull-request`, { resourceId }),
+  rebaseGitResourceIntoMain: (resourceId) => call('rebase_git_resource_into_main', 'POST', `/api/git-resources/${resourceId}/rebase-main`, { resourceId }),
 
   // ─── Tasks ───
   getTasks: (projectId) => call('get_tasks', 'GET', `/api/projects/${projectId}/tasks`, { projectId }),

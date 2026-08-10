@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { GitBranch, CalendarRange, Radio, X, Tag, ChevronDown, Loader2, Swords } from 'lucide-react';
+import { GitBranch, CalendarRange, Radio, X, Tag, ChevronDown, Loader2, Swords, GitFork, GitPullRequest, GitMerge } from 'lucide-react';
 import { api } from '../../lib/api';
 import { IS_TAURI, tauriListen } from '../../lib/tauriEvents';
 import { useTranslation } from '../../i18n/I18nProvider';
@@ -37,6 +37,8 @@ export default function OrchestrationView({ tasks, projectId, onViewLogs, onStat
   const [viewType, setViewType] = useState('graph'); // 'graph' | 'timeline' | 'live' | 'battle'
   const [tagFilter, setTagFilter] = useState([]);
   const [tagDropdownOpen, setTagDropdownOpen] = useState(false);
+  const [gitResources, setGitResources] = useState([]);
+  const [gitAction, setGitAction] = useState(null);
   const tagDropdownRef = useRef(null);
   const refreshCounter = useRef(0);
 
@@ -61,10 +63,16 @@ export default function OrchestrationView({ tasks, projectId, onViewLogs, onStat
       .finally(() => setLoading(false));
   }, [projectId]);
 
+  const loadGitResources = useCallback(() => {
+    if (!IS_TAURI || !projectId) return;
+    api.getGitResources(projectId).then(setGitResources).catch((e) => console.error('Failed to load branch inventory:', e));
+  }, [projectId]);
+
   // Reload on task changes
   useEffect(() => {
     loadGraph();
-  }, [loadGraph, tasks]);
+    loadGitResources();
+  }, [loadGraph, loadGitResources, tasks]);
 
   // Reload saved positions when project changes
   useEffect(() => {
@@ -77,8 +85,9 @@ export default function OrchestrationView({ tasks, projectId, onViewLogs, onStat
     return tauriListen('task:updated', () => {
       refreshCounter.current++;
       loadGraph();
+      loadGitResources();
     });
-  }, [loadGraph]);
+  }, [loadGraph, loadGitResources]);
 
   // Tag filter
   const { activeTags, tagCounts } = useMemo(() => {
@@ -147,6 +156,25 @@ export default function OrchestrationView({ tasks, projectId, onViewLogs, onStat
     },
     [onStatusChange],
   );
+
+  const createResourcePr = async (resource) => {
+    setGitAction(`pr-${resource.id}`);
+    try {
+      const result = await api.createGitResourcePr(resource.id);
+      setGitResources((items) => items.map((item) => item.id === resource.id ? { ...item, status: 'pr_open', pr_url: result.url } : item));
+    } catch (error) { console.error('Failed to create pull request:', error); }
+    finally { setGitAction(null); }
+  };
+
+  const rebaseResource = async (resource) => {
+    if (!window.confirm(`Rebase ${resource.branch_name} onto ${resource.base_branch} and fast-forward ${resource.base_branch}?`)) return;
+    setGitAction(`rebase-${resource.id}`);
+    try {
+      await api.rebaseGitResourceIntoMain(resource.id);
+      setGitResources((items) => items.map((item) => item.id === resource.id ? { ...item, status: 'rebased' } : item));
+    } catch (error) { console.error('Failed to rebase branch:', error); loadGitResources(); }
+    finally { setGitAction(null); }
+  };
 
   if (loading) {
     return (
@@ -260,11 +288,42 @@ export default function OrchestrationView({ tasks, projectId, onViewLogs, onStat
             <Swords size={12} />
             Battle
           </button>
+          <button
+            onClick={() => setViewType('branches')}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+              viewType === 'branches' ? 'bg-blue-500/15 text-blue-400' : 'text-surface-500 hover:text-surface-300'
+            }`}
+          >
+            <GitFork size={12} />
+            Branches
+          </button>
         </div>
       </div>
 
       <div className="flex-1 flex gap-3 min-h-0">
-        {viewType === 'battle' ? (
+        {viewType === 'branches' ? (
+          <div className="flex-1 min-w-0 rounded-xl border border-surface-800 bg-surface-900/40 overflow-auto">
+            <div className="grid grid-cols-[minmax(180px,2fr)_90px_minmax(140px,2fr)_100px_140px_170px] gap-3 px-4 py-2 text-[10px] uppercase tracking-wider text-surface-600 border-b border-surface-800">
+              <span>Branch</span><span>Kind</span><span>Worktree</span><span>Status</span><span>Updated</span><span>Actions</span>
+            </div>
+            {gitResources.length === 0 ? (
+              <div className="py-12 text-center text-xs text-surface-600">Branches and worktrees created by tasks will appear here.</div>
+            ) : gitResources.map((resource) => (
+              <div key={resource.id} className="grid grid-cols-[minmax(180px,2fr)_90px_minmax(140px,2fr)_100px_140px_170px] gap-3 px-4 py-3 text-xs border-b border-surface-800/60 items-center">
+                <code className="text-blue-300 truncate" title={resource.branch_name}>{resource.branch_name}</code>
+                <span className="text-surface-400 capitalize">{resource.kind}</span>
+                <code className="text-[10px] text-surface-500 truncate" title={resource.worktree_path || ''}>{resource.worktree_path || '—'}</code>
+                <span className={`w-fit rounded-full px-2 py-0.5 text-[10px] ${resource.status === 'failed' ? 'bg-red-500/15 text-red-400' : resource.status === 'rebased' || resource.status === 'pr_open' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-surface-800 text-surface-400'}`}>{resource.status}</span>
+                <span className="text-[10px] text-surface-600">{resource.updated_at || resource.created_at || '—'}</span>
+                <div className="flex gap-1.5">
+                  <button disabled={!!gitAction || !!resource.pr_url} onClick={() => createResourcePr(resource)} title="Push and create a pull request" className="p-1.5 rounded bg-purple-500/15 text-purple-300 disabled:opacity-35"><GitPullRequest size={12} /></button>
+                  <button disabled={!!gitAction || resource.status === 'rebased'} onClick={() => rebaseResource(resource)} title={`Rebase and fast-forward ${resource.base_branch}`} className="p-1.5 rounded bg-emerald-500/15 text-emerald-300 disabled:opacity-35"><GitMerge size={12} /></button>
+                  {resource.pr_url && <a href={resource.pr_url} target="_blank" rel="noreferrer" className="text-[10px] text-purple-300 self-center">Open PR</a>}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : viewType === 'battle' ? (
           <BattleView tasks={filteredTasks} projectId={projectId} />
         ) : viewType === 'live' ? (
           /* Live Observability Panel — full width */

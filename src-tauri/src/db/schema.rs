@@ -59,6 +59,8 @@ pub fn create_tables(conn: &Connection) {
             label TEXT DEFAULT '',
             is_primary INTEGER DEFAULT 0,
             access_mode TEXT DEFAULT 'write' CHECK(access_mode IN ('read','write')),
+            -- Zero inherits the project-wide concurrency ceiling.
+            max_concurrent INTEGER DEFAULT 0,
             sort_order INTEGER DEFAULT 0,
             created_at DATETIME DEFAULT (datetime('now','localtime')),
             updated_at DATETIME DEFAULT (datetime('now','localtime')),
@@ -359,6 +361,7 @@ pub fn create_tables(conn: &Connection) {
         CREATE TABLE IF NOT EXISTS task_groups (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             project_id INTEGER NOT NULL,
+            root_id INTEGER,
             trunk_branch TEXT NOT NULL,
             base_branch TEXT NOT NULL DEFAULT 'main',
             -- The task the user actually asked for. The rest are its prerequisites.
@@ -375,7 +378,33 @@ pub fn create_tables(conn: &Connection) {
             created_at DATETIME DEFAULT (datetime('now','localtime')),
             updated_at DATETIME DEFAULT (datetime('now','localtime')),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (root_id) REFERENCES project_roots(id) ON DELETE SET NULL,
             FOREIGN KEY (target_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+
+        -- Durable inventory of every branch/worktree created by orchestration.
+        -- Rows remain after cleanup or landing so the project retains an audit trail.
+        CREATE TABLE IF NOT EXISTS git_resources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            root_id INTEGER,
+            task_id INTEGER,
+            group_id INTEGER,
+            kind TEXT NOT NULL CHECK(kind IN ('task','integration')),
+            branch_name TEXT NOT NULL,
+            base_branch TEXT NOT NULL DEFAULT 'main',
+            worktree_path TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            pr_url TEXT,
+            last_error TEXT,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime')),
+            removed_at DATETIME,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (root_id) REFERENCES project_roots(id) ON DELETE SET NULL,
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL,
+            FOREIGN KEY (group_id) REFERENCES task_groups(id) ON DELETE SET NULL,
+            UNIQUE(project_id, root_id, branch_name)
         );
 
         -- UNIQUE(task_id) rather than UNIQUE(group_id, task_id): a task in two
@@ -422,6 +451,8 @@ pub fn create_tables(conn: &Connection) {
             ON task_group_members(group_id)",
         "CREATE INDEX IF NOT EXISTS idx_task_groups_project
             ON task_groups(project_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_git_resources_project
+            ON git_resources(project_id, updated_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_prompt_templates_project ON prompt_templates(project_id)",
         "CREATE INDEX IF NOT EXISTS idx_webhooks_project ON webhooks(project_id)",
         "CREATE INDEX IF NOT EXISTS idx_roles_project ON roles(project_id)",
@@ -853,6 +884,16 @@ pub fn run_migrations(conn: &Connection) {
             "tasks",
             "primary_root_id",
             "ALTER TABLE tasks ADD COLUMN primary_root_id INTEGER",
+        ),
+        (
+            "project_roots",
+            "max_concurrent",
+            "ALTER TABLE project_roots ADD COLUMN max_concurrent INTEGER DEFAULT 0",
+        ),
+        (
+            "task_groups",
+            "root_id",
+            "ALTER TABLE task_groups ADD COLUMN root_id INTEGER",
         ),
     ];
 

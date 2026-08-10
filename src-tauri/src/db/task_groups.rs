@@ -29,6 +29,7 @@ pub const STATUS_STOPPED: &str = "stopped";
 pub struct TaskGroup {
     pub id: i64,
     pub project_id: i64,
+    pub root_id: Option<i64>,
     pub trunk_branch: String,
     pub base_branch: String,
     pub target_task_id: i64,
@@ -42,6 +43,7 @@ fn row_to_group(row: &Row) -> rusqlite::Result<TaskGroup> {
     Ok(TaskGroup {
         id: row.get("id")?,
         project_id: row.get("project_id")?,
+        root_id: row.get("root_id").ok().flatten(),
         trunk_branch: row.get("trunk_branch")?,
         base_branch: row.get("base_branch")?,
         target_task_id: row.get("target_task_id")?,
@@ -68,6 +70,31 @@ pub fn create(
     target_task_id: i64,
     member_ids: &[i64],
 ) -> Result<i64, AppError> {
+    let root_id = member_ids
+        .first()
+        .and_then(|id| super::tasks::get_by_id(db, *id).and_then(|task| task.primary_root_id));
+    create_for_root(
+        db,
+        project_id,
+        root_id,
+        trunk_branch,
+        base_branch,
+        target_task_id,
+        member_ids,
+    )
+}
+
+/// Repository-scoped variant used by the multi-root orchestrator.
+#[allow(clippy::too_many_arguments)]
+pub fn create_for_root(
+    db: &DbPool,
+    project_id: i64,
+    root_id: Option<i64>,
+    trunk_branch: &str,
+    base_branch: &str,
+    target_task_id: i64,
+    member_ids: &[i64],
+) -> Result<i64, AppError> {
     if member_ids.is_empty() {
         return Err(AppError::Validation(
             "a group needs at least one member".to_string(),
@@ -83,9 +110,9 @@ pub fn create(
 
     super::with_transaction(db, |conn| {
         conn.execute(
-            "INSERT INTO task_groups (project_id, trunk_branch, base_branch, target_task_id)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![project_id, trunk_branch, base_branch, target_task_id],
+            "INSERT INTO task_groups (project_id, root_id, trunk_branch, base_branch, target_task_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![project_id, root_id, trunk_branch, base_branch, target_task_id],
         )
         .map_err(|e| e.to_string())?;
         let group_id = conn.last_insert_rowid();
