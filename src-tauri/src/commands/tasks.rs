@@ -59,6 +59,7 @@ pub fn create_task(
     role_id: Option<i64>,
     parentTaskId: Option<i64>,
     tags: Option<String>,
+    target_root_ids: Option<Vec<i64>>,
     primary_root_id: Option<i64>,
     reference_root_ids: Option<Vec<i64>>,
 ) -> Result<tq::Task, String> {
@@ -83,10 +84,11 @@ pub fn create_task(
         role_id,
         tags.as_deref(),
     );
-    db::workspaces::set_task_roots(
+    let targets = target_root_ids.unwrap_or_else(|| primary_root_id.into_iter().collect());
+    db::workspaces::set_task_workspace(
         &db,
         id,
-        primary_root_id,
+        &targets,
         reference_root_ids.as_deref().unwrap_or(&[]),
     )?;
 
@@ -134,6 +136,7 @@ pub fn update_task(
     thinking_effort: Option<String>,
     role_id: Option<i64>,
     tags: Option<String>,
+    target_root_ids: Option<Vec<i64>>,
     primary_root_id: Option<i64>,
     reference_root_ids: Option<Vec<i64>>,
 ) -> Result<tq::Task, String> {
@@ -166,11 +169,20 @@ pub fn update_task(
         },
         tags.as_deref().or(task.tags.as_deref()),
     );
-    if primary_root_id.is_some() || reference_root_ids.is_some() {
-        db::workspaces::set_task_roots(
+    if target_root_ids.is_some() || primary_root_id.is_some() || reference_root_ids.is_some() {
+        let targets = target_root_ids.unwrap_or_else(|| {
+            let existing = db::workspaces::task_target_ids(&db, id);
+            match primary_root_id {
+                Some(primary) => std::iter::once(primary)
+                    .chain(existing.into_iter().filter(|id| *id != primary))
+                    .collect(),
+                None => existing,
+            }
+        });
+        db::workspaces::set_task_workspace(
             &db,
             id,
-            primary_root_id.or(task.primary_root_id),
+            &targets,
             reference_root_ids
                 .as_deref()
                 .unwrap_or(&db::workspaces::task_reference_ids(&db, id)),
@@ -790,17 +802,32 @@ fn execute_done_side_effects(db: &crate::db::DbPool, app: &AppHandle, id: i64, t
     if let Some(project) = pq::get_by_id(db, task.project_id) {
         let fresh_task = tq::get_by_id(db, id).unwrap_or(task.clone());
         let project_root = db::workspaces::task_working_dir(db, &fresh_task, &project);
-        // Use worktree dir for PR creation (where commits live), fall back to project dir
-        let pr_dir = runner::get_task_worktree(id).unwrap_or_else(|| project_root.clone());
-        runner::auto_create_pr_public(&fresh_task, &pr_dir, &project, db, app);
-        let after_pr = tq::get_by_id(db, id).unwrap_or(fresh_task.clone());
-        // Cleanup uses project root (manages worktrees and branches)
-        let cleanup = runner::cleanup_task_branch(&after_pr, &project_root, &project, db);
-        runner::report_task_branch_outcome(cleanup, id, db, app);
-        // Approving the group's target task is what lands its trunk on the base.
-        if let Some(landed) = runner::finish_group_if_complete(db, id, &project_root, &project) {
-            runner::report_branch_cleanup(landed, id, db, app);
+        let is_multi_repo = db::workspaces::task_target_ids(db, id).len() > 1;
+        if is_multi_repo {
+            activity::add(
+                db,
+                task.project_id,
+                Some(id),
+                "change_set_ready",
+                "Multi-repository change set is ready. Use Create PRs or Rebase all into main to land every repository together.",
+                None,
+            );
+        } else {
+            // Use worktree dir for PR creation (where commits live), fall back to project dir
+            let pr_dir = runner::get_task_worktree(id).unwrap_or_else(|| project_root.clone());
+            runner::auto_create_pr_public(&fresh_task, &pr_dir, &project, db, app);
+            let after_pr = tq::get_by_id(db, id).unwrap_or(fresh_task.clone());
+            // Cleanup uses project root (manages worktrees and branches)
+            let cleanup = runner::cleanup_task_branch(&after_pr, &project_root, &project, db);
+            runner::report_task_branch_outcome(cleanup, id, db, app);
+            // Approving the group's target task is what lands its trunk on the base.
+            if let Some(landed) = runner::finish_group_if_complete(db, id, &project_root, &project)
+            {
+                runner::report_branch_cleanup(landed, id, db, app);
+            }
         }
+
+        let after_pr = tq::get_by_id(db, id).unwrap_or(fresh_task.clone());
 
         // Auto-close linked GitHub issue
         if project.github_sync_enabled.unwrap_or(0) == 1 {

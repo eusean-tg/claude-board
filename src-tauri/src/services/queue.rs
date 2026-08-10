@@ -293,9 +293,14 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
         t.status.as_deref() == Some(TaskStatus::InProgress.as_str())
             && (runner::is_running(t.id) || runner::is_starting(t.id))
     }) {
-        *running_by_root
-            .entry(running_task.primary_root_id)
-            .or_default() += 1;
+        let target_ids = db::workspaces::task_target_ids(db, running_task.id);
+        for root_id in if target_ids.is_empty() {
+            running_task.primary_root_id.into_iter().collect()
+        } else {
+            target_ids
+        } {
+            *running_by_root.entry(Some(root_id)).or_default() += 1;
+        }
     }
     let mut started = 0;
 
@@ -306,18 +311,22 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
         if runner::is_running(task.id) || runner::is_starting(task.id) {
             continue;
         }
-        let root_limit = task
-            .primary_root_id
-            .and_then(|id| roots.iter().find(|root| root.id == id))
-            .map(|root| root.max_concurrent)
-            .filter(|limit| *limit > 0)
-            .unwrap_or(max_conc as i64) as usize;
-        if running_by_root
-            .get(&task.primary_root_id)
-            .copied()
-            .unwrap_or(0)
-            >= root_limit
-        {
+        let target_ids = db::workspaces::task_target_ids(db, task.id);
+        let target_ids = if target_ids.is_empty() {
+            task.primary_root_id.into_iter().collect::<Vec<_>>()
+        } else {
+            target_ids
+        };
+        let repository_full = target_ids.iter().any(|root_id| {
+            let root_limit = roots
+                .iter()
+                .find(|root| root.id == *root_id)
+                .map(|root| root.max_concurrent)
+                .filter(|limit| *limit > 0)
+                .unwrap_or(max_conc as i64) as usize;
+            running_by_root.get(&Some(*root_id)).copied().unwrap_or(0) >= root_limit
+        });
+        if repository_full {
             continue;
         }
 
@@ -370,7 +379,9 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
             app.emit("task:updated", &val).ok();
         }
         started += 1;
-        *running_by_root.entry(task.primary_root_id).or_default() += 1;
+        for root_id in target_ids {
+            *running_by_root.entry(Some(root_id)).or_default() += 1;
+        }
     }
 }
 

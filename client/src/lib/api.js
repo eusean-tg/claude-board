@@ -80,6 +80,7 @@ export const api = {
   getTasks: (projectId) => call('get_tasks', 'GET', `/api/projects/${projectId}/tasks`, { projectId }),
   getTask: (id) => call('get_task', 'GET', `/api/tasks/${id}`, { id }),
   getTaskReferenceRoots: (taskId) => call('get_task_reference_roots', 'GET', `/api/tasks/${taskId}/roots`, { taskId }),
+  getTaskTargetRoots: (taskId) => call('get_task_target_roots', 'GET', `/api/tasks/${taskId}/target-roots`, { taskId }),
   createTask: (projectId, data) =>
     call('create_task', 'POST', `/api/projects/${projectId}/tasks`, { projectId, ...data }, data),
   updateTask: (id, data) => call('update_task', 'PUT', `/api/tasks/${id}`, { id, ...data }, data),

@@ -7,27 +7,28 @@ repositories, not like several independent app instances sharing a database.
 
 - Run one Board instance. It owns scheduling, task state, dependency edges, usage,
   branch/worktree inventory, and project memory.
-- Give every project multiple repository roots. A task has exactly one writable
-  target repository and may have any number of read-only reference repositories.
+- Give every project multiple repository roots. A task owns an ordered set of one
+  or more writable target repositories and may also have read-only references.
 - Give every implementation task, process change, plan, or overarching initiative
   its own branch. Agents never implement directly on the base branch.
-- Give every active task its own Git worktree. If isolation cannot be created, the
-  task does not start; it never falls back to a shared checkout.
-- Model cross-repository work as separate repository-scoped tasks connected by
-  dependency edges. The dependency graph may span repositories, but a Git branch,
-  worktree, or integration trunk never does.
+- Give every active task one branch/worktree in every writable target repository.
+  The coordinating agent starts in the first target and receives the other isolated
+  worktrees as additional writable directories. If any unit cannot be isolated, the
+  whole task refuses to start.
+- Split tasks by job/outcome, not repository. “Add reactions to DMs” is one task
+  spanning frontend, backend, and network services when those edits deliver one
+  cohesive feature.
 
 ## Recommended hierarchy
 
 1. Create an initiative/plan that states the outcome, affected repositories,
    contracts, rollout order, and rollback conditions.
-2. Split it into repository-scoped tasks. If a change touches three repositories,
-   create at least three implementation tasks.
+2. Split it into independently understandable jobs. Assign every repository a job
+   needs to that task's writable target set.
 3. Add explicit dependency edges only for real delivery constraints. Independent
    tasks remain in the same execution wave and run concurrently.
-4. Use one repository integration run for each repository represented in the graph.
-   Cross-repository dependencies release the next repository's ready tasks after the
-   upstream task is approved.
+4. Each task keeps repository-specific Git units beneath its shared task ID. Other
+   tasks depend on the shared job, not on an incidental repository event.
 5. Finish with a merge session: review each repository integration branch, choose PR
    or guarded rebase, run repository tests, then record the rollout result in project
    memory.
@@ -35,14 +36,15 @@ repositories, not like several independent app instances sharing a database.
 ## Branch and worktree rules
 
 - Task branches are deterministic and collision-resistant:
-  `<type>/task-<id>-<title-slug>`.
+  `<type>/task-<id>-<title-slug>`. The same task branch name is used in every target
+  repository, while each branch/worktree remains a separately tracked Git resource.
 - Dependency runs use `trunk/<type>/<title-slug>` inside one repository only.
 - The Branches view is the source of truth for active, removed, failed, PR-open, and
   rebased resources. Do not infer state from folders under `.worktrees`.
 - A removed worktree remains in the ledger. Cleanup changes lifecycle state; it does
   not erase history.
 - Never reuse one worktree for two active tasks, never let two tasks own one branch,
-  and never allow an agent to check out another task's branch.
+  and never treat a logical task as a single cross-repository Git branch.
 
 ## Concurrency
 
@@ -63,16 +65,22 @@ task's repository has reached its own ceiling.
 
 ### Create PR
 
-Use this for shared, protected, or remotely reviewed base branches. The action pushes
-the tracked branch and creates a provider-native pull/merge request. The resulting URL
-and lifecycle state are stored in the branch ledger.
+Use this for shared, protected, or remotely reviewed base branches. The task action
+pushes every repository branch and creates one provider-native pull/merge request per
+repository. Each URL and lifecycle result is stored separately under the shared task.
 
 ### Rebase into base
 
-Use this for a deliberate local landing. Board rebases the tracked branch onto the
-configured base branch in an isolated worktree, then fast-forwards the base branch.
-It refuses dirty worktrees, missing branches, running tasks, and rebase conflicts.
-Conflicts abort the rebase and leave the base branch untouched.
+Use this for a deliberate local landing. Board first preflights every repository. If
+one branch, base, checkout, or worktree is not ready, no repository is changed. It
+then rebases each task branch in an isolated worktree and fast-forwards that
+repository's configured base branch, returning a per-repository result.
+
+Git cannot provide an atomic transaction across unrelated repositories. The
+preflight prevents known partial landings, but a later rebase conflict or an external
+base-branch change can still leave earlier repositories integrated. Board preserves
+and reports every repository result so the merge session can finish or revert the
+change set deliberately.
 
 For a shared repository, prefer a PR. Use direct rebase only when the user performing
 the merge owns the base branch and has confirmed the branch is ready.
@@ -82,7 +90,7 @@ the merge owns the base branch and has confirmed the branch is ready.
 Every completed task records a project-memory handoff containing:
 
 - what changed and why;
-- target repository and branch;
+- every target repository and branch;
 - commits and diff summary;
 - tests run and their result;
 - contracts or behavior downstream tasks must rely on;

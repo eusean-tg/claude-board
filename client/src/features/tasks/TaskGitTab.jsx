@@ -21,7 +21,8 @@ export function TaskGitTab({ d, detail, task, hasGit }) {
   const [showFullDiff, setShowFullDiff] = useState(false);
   const [fullDiff, setFullDiff] = useState(null);
   const [diffLoading, setDiffLoading] = useState(false);
-  const [prUrl, setPrUrl] = useState(d.pr_url || null);
+  const [prUrls, setPrUrls] = useState(() => d.pr_url ? [{ url: d.pr_url, repository: 'Repository' }] : []);
+  const [allPrsCreated, setAllPrsCreated] = useState(false);
   const [gitAction, setGitAction] = useState(null);
   const [gitMessage, setGitMessage] = useState(null);
   const branch = d.branch_name || task?.branch_name;
@@ -30,8 +31,10 @@ export function TaskGitTab({ d, detail, task, hasGit }) {
     setGitAction('pr'); setGitMessage(null);
     try {
       const result = await api.createTaskPr(task.id);
-      setPrUrl(result.url);
-      setGitMessage({ type: 'success', text: `Pull request created on ${result.provider || 'remote'}.` });
+      const created = (result.pullRequests || []).filter((item) => item.success).map((item) => item.result);
+      setPrUrls(created);
+      setAllPrsCreated(!!result.allSucceeded);
+      setGitMessage({ type: result.allSucceeded ? 'success' : 'error', text: `${created.length}/${result.pullRequests?.length || 0} repository pull requests are ready.` });
     } catch (error) {
       setGitMessage({ type: 'error', text: error.message });
     } finally { setGitAction(null); }
@@ -42,7 +45,8 @@ export function TaskGitTab({ d, detail, task, hasGit }) {
     setGitAction('rebase'); setGitMessage(null);
     try {
       const result = await api.rebaseTaskIntoMain(task.id);
-      setGitMessage({ type: 'success', text: `${result.branch} was rebased and ${result.base} was fast-forwarded.` });
+      const integrated = (result.repositories || []).filter((item) => item.success).length;
+      setGitMessage({ type: result.allSucceeded ? 'success' : 'error', text: `${integrated}/${result.repositories?.length || 0} repository branches were integrated.` });
     } catch (error) {
       setGitMessage({ type: 'error', text: error.message });
     } finally { setGitAction(null); }
@@ -51,29 +55,30 @@ export function TaskGitTab({ d, detail, task, hasGit }) {
   return (
     <div className="space-y-4">
       {/* Pull Request */}
-      {prUrl && (
+      {prUrls.map((pullRequest) => (
         <a
-          href={prUrl}
+          key={pullRequest.url}
+          href={pullRequest.url}
           target="_blank"
           rel="noopener noreferrer"
           className="flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-lg px-3 py-2.5 text-sm text-purple-300 hover:bg-purple-500/15 transition-colors"
         >
           <GitPullRequest size={14} />
-          <span className="truncate">{prUrl}</span>
+          <span className="truncate">{pullRequest.repository}: {pullRequest.url}</span>
           <ExternalLink size={12} className="flex-shrink-0 ml-auto" />
         </a>
-      )}
+      ))}
 
       {branch && (
         <div className="rounded-lg border border-surface-800 bg-surface-900/50 p-3 space-y-2">
           <div className="flex items-center justify-between gap-3">
             <code className="text-[11px] text-surface-400 truncate">{branch}</code>
             <div className="flex gap-2 shrink-0">
-              <button onClick={createPr} disabled={!!gitAction || !!prUrl} className="flex items-center gap-1.5 rounded-md bg-purple-500/15 px-2.5 py-1.5 text-xs text-purple-300 hover:bg-purple-500/25 disabled:opacity-40">
-                <GitPullRequest size={13} /> {gitAction === 'pr' ? 'Creating…' : prUrl ? 'PR created' : 'Create PR'}
+              <button onClick={createPr} disabled={!!gitAction || allPrsCreated} className="flex items-center gap-1.5 rounded-md bg-purple-500/15 px-2.5 py-1.5 text-xs text-purple-300 hover:bg-purple-500/25 disabled:opacity-40">
+                <GitPullRequest size={13} /> {gitAction === 'pr' ? 'Creating…' : allPrsCreated ? 'PRs created' : 'Create PRs'}
               </button>
               <button onClick={rebaseIntoMain} disabled={!!gitAction} className="flex items-center gap-1.5 rounded-md bg-emerald-500/15 px-2.5 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40">
-                <GitMerge size={13} /> {gitAction === 'rebase' ? 'Rebasing…' : 'Rebase into main'}
+                <GitMerge size={13} /> {gitAction === 'rebase' ? 'Rebasing…' : 'Rebase all into main'}
               </button>
             </div>
           </div>

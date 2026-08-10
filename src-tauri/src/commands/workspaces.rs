@@ -25,6 +25,11 @@ pub fn get_task_reference_roots(task_id: i64) -> Vec<i64> {
 }
 
 #[tauri::command]
+pub fn get_task_target_roots(task_id: i64) -> Vec<i64> {
+    workspaces::task_target_ids(&db::get_db(), task_id)
+}
+
+#[tauri::command]
 pub fn get_project_memory(project_id: i64, limit: Option<i64>) -> Vec<workspaces::MemoryEntry> {
     workspaces::list_memory(&db::get_db(), project_id, limit.unwrap_or(50).clamp(1, 200))
 }

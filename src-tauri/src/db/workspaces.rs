@@ -185,23 +185,52 @@ pub fn set_task_roots(
     primary_root_id: Option<i64>,
     references: &[i64],
 ) -> Result<(), String> {
+    set_task_workspace(
+        db,
+        task_id,
+        &primary_root_id.into_iter().collect::<Vec<_>>(),
+        references,
+    )
+}
+
+/// Assign the writable repositories owned by one logical task/change set. The
+/// first target is the coordinating agent's working directory and remains mirrored
+/// to `tasks.primary_root_id` for compatibility with older callers.
+pub fn set_task_workspace(
+    db: &DbPool,
+    task_id: i64,
+    target_root_ids: &[i64],
+    references: &[i64],
+) -> Result<(), String> {
     let task = tasks::get_by_id(db, task_id).ok_or("Task not found")?;
     let project = projects::get_by_id(db, task.project_id).ok_or("Project not found")?;
     ensure_legacy_root(db, project.id, &project.working_dir);
     let roots = list_roots(db, project.id);
-    let primary = primary_root_id
-        .and_then(|id| {
+    let mut targets: Vec<i64> = target_root_ids
+        .iter()
+        .copied()
+        .filter(|id| {
             roots
                 .iter()
-                .find(|r| r.id == id && r.access_mode == "write")
-                .map(|r| r.id)
+                .any(|root| root.id == *id && root.access_mode == "write")
         })
-        .or_else(|| roots.iter().find(|r| r.is_primary).map(|r| r.id))
-        .ok_or("Workspace has no writable root")?;
+        .collect();
+    targets.dedup();
+    if targets.is_empty() {
+        targets.push(
+            roots
+                .iter()
+                .find(|root| root.is_primary && root.access_mode == "write")
+                .or_else(|| roots.iter().find(|root| root.access_mode == "write"))
+                .map(|root| root.id)
+                .ok_or("Workspace has no writable root")?,
+        );
+    }
+    let primary = targets[0];
     let valid_refs: Vec<i64> = references
         .iter()
         .copied()
-        .filter(|id| *id != primary && roots.iter().any(|r| r.id == *id))
+        .filter(|id| !targets.contains(id) && roots.iter().any(|r| r.id == *id))
         .collect();
     super::with_transaction(db, |conn| {
         conn.execute(
@@ -216,6 +245,18 @@ pub fn set_task_roots(
             params![task_id, primary],
         )
         .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM task_repo_targets WHERE task_id=?1",
+            params![task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        for (index, root_id) in targets.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO task_repo_targets(task_id,root_id,sort_order) VALUES(?1,?2,?3)",
+                params![task_id, root_id, index as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         for root_id in &valid_refs {
             conn.execute(
                 "INSERT INTO task_roots(task_id,root_id,role) VALUES(?1,?2,'reference')",
@@ -225,6 +266,40 @@ pub fn set_task_roots(
         }
         Ok(())
     })
+}
+
+pub fn task_target_ids(db: &DbPool, task_id: i64) -> Vec<i64> {
+    let conn = db.lock();
+    let mut stmt = match conn.prepare(
+        "SELECT root_id FROM task_repo_targets WHERE task_id=?1 ORDER BY sort_order,root_id",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return vec![],
+    };
+    let ids: Vec<i64> = stmt
+        .query_map(params![task_id], |row| row.get(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    drop(stmt);
+    drop(conn);
+    if !ids.is_empty() {
+        return ids;
+    }
+    tasks::get_by_id(db, task_id)
+        .and_then(|task| task.primary_root_id)
+        .into_iter()
+        .collect()
+}
+
+pub fn task_target_roots(db: &DbPool, task_id: i64) -> Vec<WorkspaceRoot> {
+    let Some(task) = tasks::get_by_id(db, task_id) else {
+        return vec![];
+    };
+    let ids = task_target_ids(db, task_id);
+    let roots = list_roots(db, task.project_id);
+    ids.into_iter()
+        .filter_map(|id| roots.iter().find(|root| root.id == id).cloned())
+        .collect()
 }
 
 pub fn task_reference_ids(db: &DbPool, task_id: i64) -> Vec<i64> {
@@ -281,7 +356,18 @@ pub fn record_task_handoff(db: &DbPool, task_id: i64) {
         .clone()
         .or(task.lifecycle_summary.clone())
         .unwrap_or_else(|| format!("Completed task: {}", task.title));
-    let details = serde_json::json!({"branch": task.branch_name, "commits": task.commits, "diffStat": task.diff_stat, "testReport": task.test_report, "model": task.model_used.as_ref().or(task.model.as_ref())}).to_string();
+    let target_roots = task_target_roots(db, task_id);
+    let git_resources = crate::db::git_resources::for_task_all(db, task_id);
+    let details = serde_json::json!({
+        "branch": task.branch_name,
+        "repositories": target_roots,
+        "gitResources": git_resources,
+        "commits": task.commits,
+        "diffStat": task.diff_stat,
+        "testReport": task.test_report,
+        "model": task.model_used.as_ref().or(task.model.as_ref())
+    })
+    .to_string();
     let conn = db.lock();
     if let Err(e) = conn.execute(
         "INSERT INTO project_memory_entries(project_id,root_id,task_id,kind,title,summary,details) VALUES(?1,?2,?3,'completion',?4,?5,?6) ON CONFLICT(task_id,kind) WHERE task_id IS NOT NULL AND kind='completion' DO UPDATE SET root_id=excluded.root_id,title=excluded.title,summary=excluded.summary,details=excluded.details,updated_at=datetime('now','localtime')",
@@ -296,12 +382,15 @@ pub fn context_envelope(db: &DbPool, project_id: i64, task_id: Option<i64>) -> S
     let references = task_id
         .map(|id| task_reference_ids(db, id))
         .unwrap_or_default();
+    let targets = task_id
+        .map(|id| task_target_ids(db, id))
+        .unwrap_or_default();
     let mut out = vec!["## Workspace Context".to_string(), "This Claude Board project is a multi-root workspace. Keep project memory separate from repository-local CLAUDE.md/AGENTS.md instructions.".into()];
     if task.is_some() {
-        out.push("Modify files only in the task target repository. Treat task reference repositories as read-only. If another repository needs changes, create a separate repository-scoped child task instead of editing it from this task.".into());
+        out.push("This task is one coordinated change set. You may modify every repository marked task target, and must keep reference repositories read-only. Keep the repositories contract-compatible and report the result as one job.".into());
     }
     for root in &roots {
-        let role = if task.as_ref().and_then(|t| t.primary_root_id) == Some(root.id) {
+        let role = if targets.contains(&root.id) {
             "task target"
         } else if references.contains(&root.id) {
             "task reference"
@@ -467,5 +556,75 @@ mod tests {
         let memory = list_memory(&db, project_id, 10);
         assert_eq!(memory.len(), 1);
         assert!(context_envelope(&db, project_id, Some(task_id)).contains("Added the API"));
+    }
+
+    #[test]
+    fn one_logical_task_owns_multiple_writable_repository_targets() {
+        let db = db();
+        let project_id = projects::create(
+            &db,
+            "Workspace",
+            "change-set",
+            "/tmp/repo-a",
+            None,
+            None,
+            None,
+            None,
+        );
+        let roots = replace_roots(
+            &db,
+            project_id,
+            &[
+                root("/tmp/repo-a", "Frontend", true, "write"),
+                root("/tmp/repo-b", "Backend", false, "write"),
+                root("/tmp/repo-c", "Reference", false, "read"),
+            ],
+            "/tmp/repo-a",
+        )
+        .unwrap();
+        let frontend = roots
+            .iter()
+            .find(|root| root.label == "Frontend")
+            .unwrap()
+            .id;
+        let backend = roots
+            .iter()
+            .find(|root| root.label == "Backend")
+            .unwrap()
+            .id;
+        let reference = roots
+            .iter()
+            .find(|root| root.label == "Reference")
+            .unwrap()
+            .id;
+        let task_id = tasks::create(
+            &db,
+            project_id,
+            "Add reactions",
+            "",
+            0,
+            "feature",
+            "",
+            "sonnet",
+            "medium",
+            None,
+            None,
+        );
+
+        set_task_workspace(&db, task_id, &[backend, frontend], &[reference, backend]).unwrap();
+
+        assert_eq!(task_target_ids(&db, task_id), vec![backend, frontend]);
+        assert_eq!(
+            tasks::get_by_id(&db, task_id).unwrap().primary_root_id,
+            Some(backend)
+        );
+        assert_eq!(task_reference_ids(&db, task_id), vec![reference]);
+        assert_eq!(
+            task_target_roots(&db, task_id)
+                .into_iter()
+                .map(|root| root.label)
+                .collect::<Vec<_>>(),
+            vec!["Backend", "Frontend"]
+        );
     }
 }

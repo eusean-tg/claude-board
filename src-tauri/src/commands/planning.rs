@@ -499,7 +499,21 @@ pub fn approve_plan(
             None,
             Some(&tags_json),
         );
-        let primary_root_id = resolve_root(t.get("repository")).or(default_root_id);
+        let mut target_root_ids: Vec<i64> = t
+            .get("repositories")
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| resolve_root(Some(value)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if target_root_ids.is_empty() {
+            if let Some(root_id) = resolve_root(t.get("repository")).or(default_root_id) {
+                target_root_ids.push(root_id);
+            }
+        }
         let reference_root_ids: Vec<i64> = t
             .get("reference_repositories")
             .and_then(|value| value.as_array())
@@ -507,11 +521,11 @@ pub fn approve_plan(
                 values
                     .iter()
                     .filter_map(|value| resolve_root(Some(value)))
-                    .filter(|id| Some(*id) != primary_root_id)
+                    .filter(|id| !target_root_ids.contains(id))
                     .collect()
             })
             .unwrap_or_default();
-        db::workspaces::set_task_roots(&db, id, primary_root_id, &reference_root_ids)?;
+        db::workspaces::set_task_workspace(&db, id, &target_root_ids, &reference_root_ids)?;
         if let Some(task) = tq::get_by_id(&db, id) {
             app.emit("task:created", &task).ok();
             created.push(task);
@@ -651,7 +665,7 @@ You MUST end your response with exactly one JSON code block in this format:
       "task_type": "feature|bugfix|refactor|docs|test|chore",
       "priority": 0,
       "acceptance_criteria": "Concrete, verifiable definition of done (e.g. 'The /api/users endpoint returns 401 for unauthenticated requests')",
-      "repository": "Exact workspace root label for the one repository this task may modify",
+      "repositories": ["Exact workspace root labels for every repository this job must modify; first is the coordinating start directory"],
       "reference_repositories": ["Exact labels of other workspace roots this task may inspect read-only"],
       "checkpoint_type": "auto|human-verify|decision|human-action"
     }}
@@ -666,7 +680,7 @@ You MUST end your response with exactly one JSON code block in this format:
 - **task_type**: One of `feature`, `bugfix`, `refactor`, `docs`, `test`, `chore`
 - **priority**: 0 (highest) to 3 (lowest), following the guidelines above
 - **acceptance_criteria**: Testable condition that proves the task is complete
-- **repository**: Required target repository. Use an exact label from Workspace Context. A task modifies exactly one repository.
+- **repositories**: Required writable repository set. Use exact labels from Workspace Context. One user-facing task may own coordinated changes across any number of repositories.
 - **reference_repositories**: Optional exact workspace root labels that this task needs to inspect but must not modify.
 - **checkpoint_type**: One of `auto` (default, fully automated), `human-verify` (AI implements, human verifies), `decision` (human chooses between options), `human-action` (human must perform non-automatable action)
 - **dependencies**: Array of `[parentIndex, childIndex]` pairs. `[0, 1]` means task 1 depends on task 0. Tasks with no dependency edges run in parallel.
@@ -674,7 +688,7 @@ You MUST end your response with exactly one JSON code block in this format:
 ### Rules
 - Create {} tasks
 - Every description must be self-contained — assume the implementing agent has no context beyond the task itself and access to the codebase
-- Split changes spanning multiple repositories into separate repository-scoped tasks and connect them with dependencies. Never assign one task to modify multiple repositories.
+- Split work by independent job/outcome, not by repository. A cohesive feature such as “add reactions to DMs” should remain one task and list frontend, backend, and network repositories together. Create separate tasks only for genuinely independent jobs or sequencing boundaries.
 - Maximize parallel execution: only add dependency edges where strictly required
 - Each task must be independently executable once its dependencies are complete"#,
         project.name,

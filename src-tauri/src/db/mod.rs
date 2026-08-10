@@ -68,6 +68,12 @@ pub fn get_db() -> DbPool {
     DB_POOL.get().expect("Database not initialized").clone()
 }
 
+/// Return the application database when the runtime has initialized it. Test-only
+/// helpers and early shutdown cleanup may legitimately run without the global pool.
+pub fn get_db_if_initialized() -> Option<DbPool> {
+    DB_POOL.get().cloned()
+}
+
 pub fn get_data_dir() -> PathBuf {
     DATA_DIR.get().expect("Data directory not set").clone()
 }

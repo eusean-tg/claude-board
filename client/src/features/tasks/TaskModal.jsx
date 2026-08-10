@@ -30,6 +30,7 @@ export default function TaskModal({ task, projectId, onSubmit, onClose, template
   const [thinkingEffort, setThinkingEffort] = useState(task?.thinking_effort || 'medium');
   const [workspaceRoots, setWorkspaceRoots] = useState([]);
   const [primaryRootId, setPrimaryRootId] = useState(task?.primary_root_id || null);
+  const [targetRootIds, setTargetRootIds] = useState(() => task?.primary_root_id ? [task.primary_root_id] : []);
   const [referenceRootIds, setReferenceRootIds] = useState([]);
   const [loading, setLoading] = useState(false);
   const [roleId, setRoleId] = useState(task?.role_id || null);
@@ -57,13 +58,21 @@ export default function TaskModal({ task, projectId, onSubmit, onClose, template
     if (!projectId) return;
     api.getWorkspaceRoots(projectId).then((roots) => {
       setWorkspaceRoots(roots || []);
-      setPrimaryRootId((current) => current || roots?.find((root) => root.is_primary)?.id || roots?.[0]?.id || null);
+      const fallback = roots?.find((root) => root.is_primary && root.access_mode === 'write')?.id || roots?.find((root) => root.access_mode === 'write')?.id || null;
+      setPrimaryRootId((current) => current || fallback);
+      setTargetRootIds((current) => current.length ? current : fallback ? [fallback] : []);
     }).catch(() => setWorkspaceRoots([]));
   }, [projectId]);
 
   useEffect(() => {
     if (!task?.id) return;
     api.getTaskReferenceRoots(task.id).then(setReferenceRootIds).catch(() => setReferenceRootIds([]));
+    if (!api.getTaskTargetRoots) return;
+    api.getTaskTargetRoots(task.id).then((ids) => {
+      if (!ids?.length) return;
+      setTargetRootIds(ids);
+      setPrimaryRootId(ids[0]);
+    }).catch(() => {});
   }, [task?.id]);
 
   // Load dependencies when editing existing task
@@ -154,7 +163,8 @@ export default function TaskModal({ task, projectId, onSubmit, onClose, template
         acceptanceCriteria: acceptanceCriteria.trim(),
         model,
         thinkingEffort,
-        primaryRootId,
+        primaryRootId: targetRootIds[0] || primaryRootId,
+        targetRootIds,
         referenceRootIds,
         roleId: roleId || null,
         tags: tags.length > 0 ? JSON.stringify(tags) : '[]',
@@ -209,27 +219,38 @@ export default function TaskModal({ task, projectId, onSubmit, onClose, template
             {workspaceRoots.length > 0 && (
               <div className="rounded-lg border border-surface-800 bg-surface-900/50 p-3 space-y-2">
                 <div>
-                  <label className="block text-xs font-medium text-surface-300 mb-1">Target repository</label>
-                  <select
-                    value={primaryRootId || ''}
-                    onChange={(e) => {
-                      const id = Number(e.target.value);
-                      setPrimaryRootId(id);
-                      setReferenceRootIds((ids) => ids.filter((rootId) => rootId !== id));
-                    }}
-                    className="input-field font-mono"
-                  >
-                    {workspaceRoots.filter((root) => root.access_mode === 'write').map((root) => (
-                      <option key={root.id} value={root.id}>{root.label || root.path.split('/').pop()} — {root.path}</option>
-                    ))}
-                  </select>
-                  <p className="text-[11px] text-surface-600 mt-1">Branches, worktrees, commits, and tests run in this repository.</p>
+                  <label className="block text-xs font-medium text-surface-300 mb-1">Repositories changed by this task</label>
+                  <div className="space-y-1.5">
+                    {workspaceRoots.filter((root) => root.access_mode === 'write').map((root) => {
+                      const selected = targetRootIds.includes(root.id);
+                      return (
+                        <label key={root.id} className="flex items-center gap-2 rounded-md bg-surface-800/70 px-2.5 py-2 text-[11px] text-surface-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={selected}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setTargetRootIds((ids) => [...ids, root.id]);
+                                setReferenceRootIds((ids) => ids.filter((id) => id !== root.id));
+                              } else if (targetRootIds.length > 1) {
+                                setTargetRootIds((ids) => ids.filter((id) => id !== root.id));
+                              }
+                            }}
+                          />
+                          <span className="font-medium">{root.label || root.path.split('/').pop()}</span>
+                          <code className="ml-auto max-w-[250px] truncate text-[9px] text-surface-600">{root.path}</code>
+                          {selected && <button type="button" onClick={(e) => { e.preventDefault(); setTargetRootIds((ids) => [root.id, ...ids.filter((id) => id !== root.id)]); setPrimaryRootId(root.id); }} className={`rounded px-1.5 py-0.5 text-[9px] ${targetRootIds[0] === root.id ? 'bg-claude/20 text-claude' : 'bg-surface-700 text-surface-500'}`}>{targetRootIds[0] === root.id ? 'Starts here' : 'Start here'}</button>}
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-surface-600 mt-1">One task and conversation; one isolated branch/worktree in every selected repository.</p>
                 </div>
                 {workspaceRoots.length > 1 && (
                   <div>
                     <div className="text-xs font-medium text-surface-400 mb-1">Reference repositories</div>
                     <div className="flex flex-wrap gap-1.5">
-                      {workspaceRoots.filter((root) => root.id !== primaryRootId).map((root) => (
+                      {workspaceRoots.filter((root) => !targetRootIds.includes(root.id)).map((root) => (
                         <label key={root.id} className="flex items-center gap-1.5 rounded-md bg-surface-800 px-2 py-1 text-[11px] text-surface-300 cursor-pointer">
                           <input
                             type="checkbox"

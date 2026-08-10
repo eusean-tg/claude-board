@@ -66,6 +66,7 @@ pub(crate) fn router() -> Router {
         .route("/api/tasks/{id}/logs", get(task_logs))
         .route("/api/tasks/{id}/revisions", get(task_revisions))
         .route("/api/tasks/{id}/roots", get(task_reference_roots))
+        .route("/api/tasks/{id}/target-roots", get(task_target_roots))
         // Blockers
         .route("/api/tasks/{id}/blockers", post(raise_blocker))
         .route("/api/tasks/{id}/blockers/open", get(open_blocker))
@@ -191,6 +192,7 @@ struct CreateTaskBody {
     thinking_effort: Option<String>,
     tags: Option<String>,
     parent_task_id: Option<i64>,
+    target_root_ids: Option<Vec<i64>>,
     primary_root_id: Option<i64>,
     reference_root_ids: Option<Vec<i64>>,
 }
@@ -213,10 +215,13 @@ async fn create_task(
         None,
         body.tags.as_deref(),
     );
-    if let Err(e) = workspaces::set_task_roots(
+    let targets = body
+        .target_root_ids
+        .unwrap_or_else(|| body.primary_root_id.into_iter().collect());
+    if let Err(e) = workspaces::set_task_workspace(
         &db,
         id,
-        body.primary_root_id,
+        &targets,
         body.reference_root_ids.as_deref().unwrap_or(&[]),
     ) {
         log::error!("set task roots via HTTP: {}", e);
@@ -245,6 +250,10 @@ async fn task_reference_roots(Path(id): Path<i64>) -> Json<serde_json::Value> {
     Json(to_json(&workspaces::task_reference_ids(&db::get_db(), id)))
 }
 
+async fn task_target_roots(Path(id): Path<i64>) -> Json<serde_json::Value> {
+    Json(to_json(&workspaces::task_target_ids(&db::get_db(), id)))
+}
+
 #[derive(Deserialize)]
 struct UpdateTaskBody {
     title: Option<String>,
@@ -255,6 +264,7 @@ struct UpdateTaskBody {
     model: Option<String>,
     thinking_effort: Option<String>,
     tags: Option<String>,
+    target_root_ids: Option<Vec<i64>>,
     primary_root_id: Option<i64>,
     reference_root_ids: Option<Vec<i64>>,
 }
@@ -288,16 +298,23 @@ async fn update_task(Path(id): Path<i64>, Json(body): Json<UpdateTaskBody>) -> i
         task.role_id,
         body.tags.as_deref().or(task.tags.as_deref()),
     );
-    if body.primary_root_id.is_some() || body.reference_root_ids.is_some() {
+    if body.target_root_ids.is_some()
+        || body.primary_root_id.is_some()
+        || body.reference_root_ids.is_some()
+    {
         let references = body
             .reference_root_ids
             .unwrap_or_else(|| workspaces::task_reference_ids(&db, id));
-        let _ = workspaces::set_task_roots(
-            &db,
-            id,
-            body.primary_root_id.or(task.primary_root_id),
-            &references,
-        );
+        let targets = body.target_root_ids.unwrap_or_else(|| {
+            let existing = workspaces::task_target_ids(&db, id);
+            match body.primary_root_id {
+                Some(primary) => std::iter::once(primary)
+                    .chain(existing.into_iter().filter(|root_id| *root_id != primary))
+                    .collect(),
+                None => existing,
+            }
+        });
+        let _ = workspaces::set_task_workspace(&db, id, &targets, &references);
     }
     match tasks::get_by_id(&db, id) {
         Some(updated) => Json(to_json(&updated)).into_response(),

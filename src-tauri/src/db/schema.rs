@@ -78,6 +78,16 @@ pub fn create_tables(conn: &Connection) {
             FOREIGN KEY (root_id) REFERENCES project_roots(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS task_repo_targets (
+            task_id INTEGER NOT NULL,
+            root_id INTEGER NOT NULL,
+            sort_order INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY (task_id, root_id),
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+            FOREIGN KEY (root_id) REFERENCES project_roots(id) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS project_memory_entries (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             project_id INTEGER NOT NULL,
@@ -95,6 +105,7 @@ pub fn create_tables(conn: &Connection) {
         );
 
         CREATE INDEX IF NOT EXISTS idx_project_roots_project ON project_roots(project_id, sort_order);
+        CREATE INDEX IF NOT EXISTS idx_task_repo_targets_task ON task_repo_targets(task_id, sort_order);
         CREATE INDEX IF NOT EXISTS idx_project_memory_project ON project_memory_entries(project_id, created_at DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_project_memory_task_completion
             ON project_memory_entries(task_id, kind) WHERE task_id IS NOT NULL AND kind='completion';

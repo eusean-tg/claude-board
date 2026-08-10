@@ -306,6 +306,7 @@ pub fn run() {
             commands::workspaces::get_workspace_roots,
             commands::workspaces::set_workspace_roots,
             commands::workspaces::get_task_reference_roots,
+            commands::workspaces::get_task_target_roots,
             commands::workspaces::get_project_memory,
             commands::git_resources::get_git_resources,
             commands::git_resources::create_task_pr,

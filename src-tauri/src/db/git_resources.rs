@@ -110,6 +110,21 @@ pub fn for_task(db: &DbPool, task_id: i64) -> Option<GitResource> {
     .flatten()
 }
 
+pub fn for_task_all(db: &DbPool, task_id: i64) -> Vec<GitResource> {
+    let conn = db.lock();
+    let mut stmt =
+        match conn.prepare("SELECT * FROM git_resources WHERE task_id=?1 ORDER BY root_id,id") {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                log::error!("list task git resources: {}", error);
+                return vec![];
+            }
+        };
+    stmt.query_map(params![task_id], read)
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
 pub fn get(db: &DbPool, id: i64) -> Option<GitResource> {
     let conn = db.lock();
     conn.query_row("SELECT * FROM git_resources WHERE id=?1", params![id], read)

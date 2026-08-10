@@ -25,7 +25,7 @@ struct ProcessInfo {
 
 type ProcessMap = Mutex<HashMap<i64, ProcessInfo>>;
 type StartingSet = Mutex<HashSet<i64>>;
-type WorktreeMap = Mutex<HashMap<i64, String>>;
+type WorktreeMap = Mutex<HashMap<i64, Vec<String>>>;
 
 static ACTIVE_PROCESSES: once_cell::sync::Lazy<ProcessMap> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
@@ -33,7 +33,8 @@ static STARTING_TASKS: once_cell::sync::Lazy<StartingSet> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
 static EVENT_CTX: once_cell::sync::Lazy<EventContext> =
     once_cell::sync::Lazy::new(EventContext::new);
-/// Maps task_id → worktree directory path. Persists across start/test phases so auto-test reuses the same worktree.
+/// Maps task_id → repository worktree paths. One logical task may own one path per
+/// writable repository and all survive across start/test phases.
 static TASK_WORKTREES: once_cell::sync::Lazy<WorktreeMap> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 /// One lock per repository path, guarding operations that check a branch out in the
@@ -304,18 +305,17 @@ fn resolve_task_base(trunk: Option<&str>, project_base: &str) -> String {
 /// a restart — and a task blocked overnight is answered in a different process
 /// from the one that created its worktree.
 fn existing_task_worktree(task_id: i64, working_dir: &str) -> Option<String> {
-    if let Some(dir) = TASK_WORKTREES.lock().get(&task_id).cloned() {
-        if Path::new(&dir).exists() {
-            return Some(dir);
-        }
-    }
     let conventional = Path::new(working_dir)
         .join(".worktrees")
         .join(format!("task-{}", task_id));
     if conventional.exists() {
         let dir = conventional.to_string_lossy().to_string();
         // Re-register it so cleanup can find it later in this process.
-        TASK_WORKTREES.lock().insert(task_id, dir.clone());
+        let mut tracked = TASK_WORKTREES.lock();
+        let paths = tracked.entry(task_id).or_default();
+        if !paths.contains(&dir) {
+            paths.push(dir.clone());
+        }
         return Some(dir);
     }
     None
@@ -434,7 +434,8 @@ fn ensure_task_worktree(
     //
     // A stopped run counts. Starting one of its members by hand should still put the
     // task on the trunk holding the run's work; the base branch has none of it.
-    let trunk = crate::db::task_groups::trunk_for_task(db, task.id);
+    let trunk = crate::db::task_groups::trunk_for_task(db, task.id)
+        .filter(|branch| git_ok(&["rev-parse", "--verify", "--quiet", branch], working_dir));
     let base = resolve_task_base(
         trunk.as_deref(),
         project.pr_base_branch.as_deref().unwrap_or("main"),
@@ -513,7 +514,12 @@ fn ensure_task_worktree(
     };
 
     if created {
-        TASK_WORKTREES.lock().insert(task.id, worktree_str.clone());
+        let mut tracked = TASK_WORKTREES.lock();
+        let paths = tracked.entry(task.id).or_default();
+        if !paths.contains(&worktree_str) {
+            paths.push(worktree_str.clone());
+        }
+        drop(tracked);
         tasks::update_branch(db, task.id, &branch_name);
         log::info!(
             "Created worktree for task {} at {} (branch: {})",
@@ -557,15 +563,96 @@ fn ensure_task_worktree(
     }
 }
 
+/// Provision every repository owned by one logical task. The first worktree is
+/// the process working directory; the rest are passed to the provider as additional
+/// writable directories.
+fn ensure_task_change_set(
+    task: &tasks::Task,
+    project: &projects::Project,
+    db: &DbPool,
+) -> Result<(String, Vec<String>, Option<String>), String> {
+    let mut roots = crate::db::workspaces::task_target_roots(db, task.id);
+    if roots.is_empty() {
+        roots.push(crate::db::workspaces::WorkspaceRoot {
+            id: task.primary_root_id.unwrap_or(0),
+            project_id: task.project_id,
+            path: project.working_dir.clone(),
+            label: "Primary".into(),
+            is_primary: true,
+            access_mode: "write".into(),
+            sort_order: 0,
+            max_concurrent: 0,
+        });
+    }
+
+    let mut dirs = Vec::new();
+    let mut branch = task.branch_name.clone();
+    for root in roots {
+        let mut unit_task = task.clone();
+        unit_task.primary_root_id = (root.id > 0).then_some(root.id);
+        unit_task.branch_name = branch.clone();
+        match ensure_task_worktree(&unit_task, &root.path, project, db) {
+            Ok((dir, created_branch)) => {
+                branch = branch.or(created_branch);
+                dirs.push(dir);
+            }
+            Err(error) => {
+                cleanup_task_worktree(task.id, &project.working_dir);
+                return Err(format!("{}: {}", root.label, error));
+            }
+        }
+    }
+    let primary = dirs
+        .first()
+        .cloned()
+        .ok_or("task has no writable repository")?;
+    Ok((primary, dirs.into_iter().skip(1).collect(), branch))
+}
+
+fn resolve_task_change_set(
+    task: &tasks::Task,
+    project: &projects::Project,
+    db: &DbPool,
+) -> (String, Vec<String>) {
+    let roots = crate::db::workspaces::task_target_roots(db, task.id);
+    if roots.is_empty() {
+        return (resolve_resume_dir(task.id, &project.working_dir), vec![]);
+    }
+    let dirs: Vec<String> = roots
+        .into_iter()
+        .map(|root| resolve_resume_dir(task.id, &root.path))
+        .collect();
+    (
+        dirs.first()
+            .cloned()
+            .unwrap_or_else(|| project.working_dir.clone()),
+        dirs.into_iter().skip(1).collect(),
+    )
+}
+
 /// Remove worktree for a task and clean up tracking state.
 fn cleanup_task_worktree(task_id: i64, working_dir: &str) {
-    let wt_dir = TASK_WORKTREES.lock().remove(&task_id);
-    if let Some(wt) = wt_dir {
+    let mut worktrees = TASK_WORKTREES.lock().remove(&task_id).unwrap_or_default();
+    if worktrees.is_empty() {
+        worktrees.push(
+            Path::new(working_dir)
+                .join(".worktrees")
+                .join(format!("task-{}", task_id))
+                .to_string_lossy()
+                .to_string(),
+        );
+    }
+    for wt in worktrees {
         let wt_path = Path::new(&wt);
+        let repo_dir = wt_path
+            .parent()
+            .and_then(Path::parent)
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| working_dir.to_string());
         if wt_path.exists() {
             let mut cmd = crate::child_env::command("git");
             cmd.args(["worktree", "remove", "--force", &wt])
-                .current_dir(working_dir)
+                .current_dir(&repo_dir)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             #[cfg(target_os = "windows")]
@@ -581,7 +668,7 @@ fn cleanup_task_worktree(task_id: i64, working_dir: &str) {
         let mut prune = crate::child_env::command("git");
         prune
             .args(["worktree", "prune"])
-            .current_dir(working_dir)
+            .current_dir(&repo_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(target_os = "windows")]
@@ -589,16 +676,26 @@ fn cleanup_task_worktree(task_id: i64, working_dir: &str) {
         prune.output().ok();
 
         log::info!("Cleaned up worktree for task {} at {}", task_id, wt);
-        let db = db::get_db();
-        if let Some(resource) = crate::db::git_resources::for_task(&db, task_id) {
-            crate::db::git_resources::set_status(&db, resource.id, "removed", None);
+        if let Some(db) = db::get_db_if_initialized() {
+            for resource in crate::db::git_resources::for_task_all(&db, task_id) {
+                if resource.worktree_path.as_deref() == Some(wt.as_str()) {
+                    crate::db::git_resources::set_status(&db, resource.id, "removed", None);
+                }
+            }
         }
     }
 }
 
+pub fn cleanup_task_worktrees(task_id: i64, working_dir: &str) {
+    cleanup_task_worktree(task_id, working_dir);
+}
+
 /// Get the worktree directory for a task, if one exists.
 pub fn get_task_worktree(task_id: i64) -> Option<String> {
-    TASK_WORKTREES.lock().get(&task_id).cloned()
+    TASK_WORKTREES
+        .lock()
+        .get(&task_id)
+        .and_then(|paths| paths.first().cloned())
 }
 
 fn scan_git_info(working_dir: &str, task_id: i64, db: &DbPool) {
@@ -956,6 +1053,34 @@ pub fn rebase_branch_into_base(
         let _ = git_in(working_dir, &["worktree", "remove", "--force", &worktree]);
     }
     landed
+}
+
+/// Read-only validation used to guarantee a task-level batch refuses before any
+/// repository is changed when one of its units is not ready to integrate.
+pub fn preflight_rebase_branch(
+    branch: &str,
+    base: &str,
+    working_dir: &str,
+    known_worktree: Option<&str>,
+) -> Result<(), String> {
+    if branch == base {
+        return Err("branch is already the base branch".into());
+    }
+    if !branch_ref_exists(branch, working_dir) {
+        return Err(format!("branch {branch} does not exist"));
+    }
+    if !branch_ref_exists(base, working_dir) {
+        return Err(format!("base branch {base} does not exist"));
+    }
+    if !working_tree_is_clean(working_dir) {
+        return Err("repository checkout has uncommitted changes".into());
+    }
+    if let Some(worktree) = known_worktree.filter(|path| Path::new(path).exists()) {
+        if !working_tree_is_clean(worktree) {
+            return Err("task worktree has uncommitted changes".into());
+        }
+    }
+    Ok(())
 }
 
 /// Land a group's trunk on its base branch, if the task that just finished was the
@@ -2245,6 +2370,7 @@ fn build_claude_args(
     allowed_tools: &str,
     mcp_server_port: u16,
     resume_session: Option<&str>,
+    additional_dirs: &[String],
 ) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -2283,6 +2409,9 @@ fn build_claude_args(
         }
     });
     args.extend(["--mcp-config".to_string(), mcp_config.to_string()]);
+    for dir in additional_dirs {
+        args.extend(["--add-dir".to_string(), dir.clone()]);
+    }
 
     // Permission mode: "auto-accept" skips all permissions, "allow-tools" whitelists specific tools,
     // "default" passes no flags (Claude CLI prompts user for each tool use)
@@ -2320,6 +2449,7 @@ fn build_codex_args(
     _allowed_tools: &str,
     mcp_server_port: u16,
     resume_session: Option<&str>,
+    additional_dirs: &[String],
 ) -> Vec<String> {
     let codex_effort = match effort {
         "max" => "xhigh",
@@ -2368,6 +2498,10 @@ fn build_codex_args(
         );
     }
 
+    for dir in additional_dirs {
+        args.extend(["--add-dir".to_string(), dir.clone()]);
+    }
+
     if let Some(id) = resume_session.map(str::trim).filter(|id| !id.is_empty()) {
         args.extend(["resume".to_string(), id.to_string(), prompt.to_string()]);
     } else {
@@ -2386,6 +2520,7 @@ fn build_agent_args(
     allowed_tools: &str,
     mcp_server_port: u16,
     resume_session: Option<&str>,
+    additional_dirs: &[String],
 ) -> Vec<String> {
     match provider {
         AgentProvider::Claude => build_claude_args(
@@ -2396,6 +2531,7 @@ fn build_agent_args(
             allowed_tools,
             mcp_server_port,
             resume_session,
+            additional_dirs,
         ),
         AgentProvider::Codex => build_codex_args(
             prompt,
@@ -2405,6 +2541,7 @@ fn build_agent_args(
             allowed_tools,
             mcp_server_port,
             resume_session,
+            additional_dirs,
         ),
     }
 }
@@ -2678,18 +2815,33 @@ fn handle_process_lifecycle(
                         tasks::get_by_id(db, task_id),
                         projects::get_by_id(db, project_id),
                     ) {
-                        auto_create_pr_public(&done_task, working_dir, &proj, db, app);
-                        let after_pr = tasks::get_by_id(db, task_id).unwrap_or(done_task.clone());
-                        let cleanup =
-                            cleanup_task_branch(&after_pr, project_working_dir, &proj, db);
-                        report_task_branch_outcome(cleanup, task_id, db, app);
-                        // The task's work is on the trunk now; if it was the one the
-                        // group exists to deliver, the trunk goes to the base branch.
-                        if let Some(landed) =
-                            finish_group_if_complete(db, task_id, project_working_dir, &proj)
-                        {
-                            report_branch_cleanup(landed, task_id, db, app);
+                        let is_multi_repo = db::workspaces::task_target_ids(db, task_id).len() > 1;
+                        if is_multi_repo {
+                            activity::add(
+                                db,
+                                project_id,
+                                Some(task_id),
+                                "change_set_ready",
+                                "Multi-repository change set is ready. Use Create PRs or Rebase all into main to land every repository together.",
+                                None,
+                            );
+                        } else {
+                            auto_create_pr_public(&done_task, working_dir, &proj, db, app);
+                            let after_pr =
+                                tasks::get_by_id(db, task_id).unwrap_or(done_task.clone());
+                            let cleanup =
+                                cleanup_task_branch(&after_pr, project_working_dir, &proj, db);
+                            report_task_branch_outcome(cleanup, task_id, db, app);
+                            // The task's work is on the trunk now; if it was the one the
+                            // group exists to deliver, the trunk goes to the base branch.
+                            if let Some(landed) =
+                                finish_group_if_complete(db, task_id, project_working_dir, &proj)
+                            {
+                                report_branch_cleanup(landed, task_id, db, app);
+                            }
                         }
+
+                        let after_pr = tasks::get_by_id(db, task_id).unwrap_or(done_task.clone());
 
                         if proj.github_sync_enabled.unwrap_or(0) == 1 {
                             if let Some(issue_num) = done_task.github_issue_number {
@@ -2882,14 +3034,12 @@ fn start_inner(
         // would remove the worktree and build a clean one whenever its in-memory
         // record is missing, which is always the case after a restart — and a
         // task blocked overnight is answered in a different process.
-        Ok((
-            resolve_resume_dir(task_id, working_dir),
-            task.branch_name.clone(),
-        ))
+        let (primary, additional) = resolve_task_change_set(task, project, &db);
+        Ok((primary, additional, task.branch_name.clone()))
     } else {
-        ensure_task_worktree(task, working_dir, project, &db)
+        ensure_task_change_set(task, project, &db)
     };
-    let (effective_dir, branch_opt) = match isolation {
+    let (effective_dir, additional_dirs, branch_opt) = match isolation {
         Ok(value) => value,
         Err(message) => {
             STARTING_TASKS.lock().remove(&task_id);
@@ -3041,6 +3191,7 @@ fn start_inner(
         allowed_tools,
         mcp_server_port,
         resume_session,
+        &additional_dirs,
     );
 
     let project_working_dir = working_dir.to_string();
@@ -3214,6 +3365,7 @@ After all checks, you MUST output this exact JSON block as your final output:
     let provider = AgentProvider::for_model(model);
     let permission_mode = project.permission_mode.as_deref().unwrap_or("auto-accept");
     let allowed_tools = project.allowed_tools.as_deref().unwrap_or("");
+    let (effective_dir, additional_dirs) = resolve_task_change_set(task, project, &db);
 
     // Snapshot baseline usage so test-phase tokens are tracked additively
     if let Some(current) = tasks::get_by_id(&db, task_id) {
@@ -3265,10 +3417,10 @@ After all checks, you MUST output this exact JSON block as your final output:
         // The auto-test is a fresh look at the finished work, not a continuation
         // of the session that produced it.
         None,
+        &additional_dirs,
     );
     // Reuse the task's worktree if one exists, otherwise fall back to project
     // working dir. Filesystem-backed, so a test after a restart still finds it.
-    let effective_dir = resolve_resume_dir(task_id, working_dir);
     let project_working_dir = working_dir.to_string();
     let project_id = task.project_id;
     let task_title = task.title.clone();
@@ -3564,26 +3716,48 @@ After all checks, you MUST output this exact JSON block as your final output:
                                 tasks::get_by_id(&db, task_id),
                                 projects::get_by_id(&db, project_id),
                             ) {
-                                // Auto-create PR from worktree dir (where commits live)
-                                auto_create_pr_public(&done_task, &effective_dir, &proj, &db, &app);
-                                // Cleanup worktree + feature branch using project root dir
+                                let is_multi_repo =
+                                    db::workspaces::task_target_ids(&db, task_id).len() > 1;
+                                if is_multi_repo {
+                                    activity::add(
+                                        &db,
+                                        project_id,
+                                        Some(task_id),
+                                        "change_set_ready",
+                                        "Multi-repository change set is ready. Use Create PRs or Rebase all into main to land every repository together.",
+                                        None,
+                                    );
+                                } else {
+                                    // Auto-create PR from worktree dir (where commits live)
+                                    auto_create_pr_public(
+                                        &done_task,
+                                        &effective_dir,
+                                        &proj,
+                                        &db,
+                                        &app,
+                                    );
+                                    // Cleanup worktree + feature branch using project root dir
+                                    let after_pr =
+                                        tasks::get_by_id(&db, task_id).unwrap_or(done_task.clone());
+                                    let cleanup = cleanup_task_branch(
+                                        &after_pr,
+                                        &project_working_dir,
+                                        &proj,
+                                        &db,
+                                    );
+                                    report_task_branch_outcome(cleanup, task_id, &db, &app);
+                                    if let Some(landed) = finish_group_if_complete(
+                                        &db,
+                                        task_id,
+                                        &project_working_dir,
+                                        &proj,
+                                    ) {
+                                        report_branch_cleanup(landed, task_id, &db, &app);
+                                    }
+                                }
+
                                 let after_pr =
                                     tasks::get_by_id(&db, task_id).unwrap_or(done_task.clone());
-                                let cleanup = cleanup_task_branch(
-                                    &after_pr,
-                                    &project_working_dir,
-                                    &proj,
-                                    &db,
-                                );
-                                report_task_branch_outcome(cleanup, task_id, &db, &app);
-                                if let Some(landed) = finish_group_if_complete(
-                                    &db,
-                                    task_id,
-                                    &project_working_dir,
-                                    &proj,
-                                ) {
-                                    report_branch_cleanup(landed, task_id, &db, &app);
-                                }
 
                                 // Auto-close linked GitHub issue
                                 if proj.github_sync_enabled.unwrap_or(0) == 1 {
@@ -4014,6 +4188,76 @@ mod tests {
             &root.to_string_lossy()
         ));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn one_task_provisions_an_isolated_worktree_in_every_target_repository() {
+        let frontend = repo("change-set-frontend");
+        let backend = repo("change-set-backend");
+        let db = test_db();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO projects(id,name,slug,working_dir) VALUES(1,'Chat','chat',?1)",
+                rusqlite::params![frontend.to_string_lossy()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks(id,project_id,title,task_type,revision_count) VALUES(980,1,'Add reactions','feature',0)",
+                [],
+            ).unwrap();
+        }
+        let roots = crate::db::workspaces::replace_roots(
+            &db,
+            1,
+            &[
+                crate::db::workspaces::WorkspaceRootInput {
+                    id: None,
+                    path: frontend.to_string_lossy().to_string(),
+                    label: Some("Frontend".into()),
+                    is_primary: Some(true),
+                    access_mode: Some("write".into()),
+                    sort_order: Some(0),
+                    max_concurrent: Some(0),
+                },
+                crate::db::workspaces::WorkspaceRootInput {
+                    id: None,
+                    path: backend.to_string_lossy().to_string(),
+                    label: Some("Backend".into()),
+                    is_primary: Some(false),
+                    access_mode: Some("write".into()),
+                    sort_order: Some(1),
+                    max_concurrent: Some(0),
+                },
+            ],
+            &frontend.to_string_lossy(),
+        )
+        .unwrap();
+        crate::db::workspaces::set_task_workspace(&db, 980, &[roots[0].id, roots[1].id], &[])
+            .unwrap();
+        let task = tasks::get_by_id(&db, 980).unwrap();
+        let project = projects::get_by_id(&db, 1).unwrap();
+
+        let (primary, additional, branch) = ensure_task_change_set(&task, &project, &db).unwrap();
+        let frontend = std::fs::canonicalize(&frontend).unwrap();
+        let backend = std::fs::canonicalize(&backend).unwrap();
+
+        assert!(
+            primary.starts_with(frontend.to_string_lossy().as_ref()),
+            "coordinating worktree {primary} should belong to {} (targets: {:?})",
+            frontend.display(),
+            crate::db::workspaces::task_target_roots(&db, 980)
+                .into_iter()
+                .map(|root| root.path)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(additional.len(), 1);
+        assert!(additional[0].starts_with(backend.to_string_lossy().as_ref()));
+        assert_eq!(branch.as_deref(), Some("feature/task-980-add-reactions"));
+        assert_eq!(crate::db::git_resources::for_task_all(&db, 980).len(), 2);
+        TASK_WORKTREES.lock().remove(&980);
+        std::fs::remove_dir_all(&frontend).ok();
+        std::fs::remove_dir_all(&backend).ok();
     }
 
     /// Inserts the project and task rows the group tables have foreign keys on.
@@ -5407,7 +5651,8 @@ mod tests {
 
     #[test]
     fn the_resume_flag_is_only_passed_with_a_session_id() {
-        let base = |resume| build_claude_args("p", "sonnet", "medium", "default", "", 4000, resume);
+        let base =
+            |resume| build_claude_args("p", "sonnet", "medium", "default", "", 4000, resume, &[]);
 
         let with = base(Some("fac5d07c-c156-4a1a-a52d-916f91b8e8a9"));
         let pos = with.iter().position(|a| a == "--resume").expect("--resume");
@@ -5444,6 +5689,7 @@ mod tests {
             "",
             4000,
             None,
+            &[],
         );
 
         assert_eq!(args.first().map(String::as_str), Some("exec"));
@@ -5459,6 +5705,32 @@ mod tests {
     }
 
     #[test]
+    fn both_providers_receive_every_additional_writable_worktree() {
+        let dirs = vec!["/tmp/backend".to_string(), "/tmp/network".to_string()];
+        let claude =
+            build_claude_args("work", "sonnet", "medium", "default", "", 4000, None, &dirs);
+        let codex = build_codex_args(
+            "work",
+            "gpt-5.6-sol",
+            "high",
+            "auto-accept",
+            "",
+            4000,
+            None,
+            &dirs,
+        );
+        for args in [claude, codex] {
+            for dir in &dirs {
+                let index = args
+                    .iter()
+                    .position(|value| value == dir)
+                    .expect("additional dir");
+                assert_eq!(args[index - 1], "--add-dir");
+            }
+        }
+    }
+
+    #[test]
     fn codex_resume_names_the_session_instead_of_using_the_picker() {
         let args = build_codex_args(
             "continue",
@@ -5468,6 +5740,7 @@ mod tests {
             "",
             4000,
             Some("session-id"),
+            &[],
         );
         let resume = args.iter().position(|arg| arg == "resume").expect("resume");
         assert_eq!(args.get(resume + 1).map(String::as_str), Some("session-id"));
