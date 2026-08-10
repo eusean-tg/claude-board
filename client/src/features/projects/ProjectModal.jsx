@@ -28,14 +28,14 @@ import {
   Star,
   History,
 } from 'lucide-react';
-import Avatar from 'boring-avatars';
-import { AVATAR_VARIANTS, AVATAR_COLORS, getEffortOptionsForModel, normalizeEffortForModel } from '../../lib/constants';
+import { AVATAR_VARIANTS, getEffortOptionsForModel, normalizeEffortForModel } from '../../lib/constants';
 import { useTranslation } from '../../i18n/I18nProvider';
 import { api } from '../../lib/api';
 import { IS_TAURI } from '../../lib/tauriEvents';
 import { useGitRepoStatus } from '../../lib/useGitRepoStatus';
 import { useModels } from '../../lib/useModels';
 import { useModelPreferences } from '../../lib/useModelPreferences';
+import ProjectAvatar, { OPENMARKET_PROJECT_AVATAR } from './ProjectAvatar';
 
 const PERMISSION_MODES = [
   {
@@ -341,16 +341,18 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
                     <div className="flex gap-4 items-start">
                       <div className="flex flex-col items-center gap-2">
                         <div className="rounded-xl overflow-hidden ring-2 ring-surface-700">
-                          <Avatar size={56} name={avatarSeed} variant={icon} colors={AVATAR_COLORS} />
+                          <ProjectAvatar size={56} name={avatarSeed} icon={icon} />
                         </div>
-                        <button
-                          type="button"
-                          onClick={randomizeSeed}
-                          className="p-1 rounded-md hover:bg-surface-800 text-surface-500 hover:text-surface-300 transition-colors"
-                          title={t('projectModal.randomize')}
-                        >
-                          <RefreshCw size={12} />
-                        </button>
+                        {icon !== OPENMARKET_PROJECT_AVATAR && (
+                          <button
+                            type="button"
+                            onClick={randomizeSeed}
+                            className="p-1 rounded-md hover:bg-surface-800 text-surface-500 hover:text-surface-300 transition-colors"
+                            title={t('projectModal.randomize')}
+                          >
+                            <RefreshCw size={12} />
+                          </button>
+                        )}
                       </div>
                       <div className="flex-1 space-y-3">
                         <Field label={t('projectModal.projectName')}>
@@ -372,9 +374,9 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
                               className={`p-0.5 rounded-lg transition-all ${
                                 icon === v ? 'ring-2 ring-claude bg-claude/10' : 'hover:bg-surface-800'
                               }`}
-                              title={v}
+                              title={v === OPENMARKET_PROJECT_AVATAR ? 'OpenMarket' : v}
                             >
-                              <Avatar size={22} name={avatarSeed} variant={v} colors={AVATAR_COLORS} />
+                              <ProjectAvatar size={22} name={avatarSeed} icon={v} />
                             </button>
                           ))}
                         </div>

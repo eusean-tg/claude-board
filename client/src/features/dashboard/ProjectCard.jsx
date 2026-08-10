@@ -1,8 +1,7 @@
 import { Cpu, Coins, Clock, CheckCircle2, Activity, Layers } from 'lucide-react';
-import Avatar from 'boring-avatars';
 import { formatTokens, formatTimeAgo as timeAgo } from '../../lib/formatters';
-import { AVATAR_COLORS } from '../../lib/constants';
 import { MiniStatusBar } from './MiniStatusBar';
+import ProjectAvatar from '../projects/ProjectAvatar';
 
 export function ProjectCard({ project, onSelect, onDelete, t }) {
   const total = project.total_tasks || 0;
@@ -26,7 +25,7 @@ export function ProjectCard({ project, onSelect, onDelete, t }) {
     >
       <div className="flex items-start gap-3.5 mb-3">
         <div className="flex-shrink-0 rounded-xl overflow-hidden ring-2 ring-surface-700 group-hover:ring-claude/30 transition-all">
-          <Avatar size={48} name={seed} variant={variant} colors={AVATAR_COLORS} />
+          <ProjectAvatar size={48} name={seed} icon={variant} />
         </div>
         <div className="flex-1 min-w-0">
           <h3 className="text-sm font-semibold text-surface-100 group-hover:text-white truncate transition-colors">

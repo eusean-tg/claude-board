@@ -27,8 +27,7 @@ import {
   SlidersHorizontal,
   MessageSquare,
 } from 'lucide-react';
-import Avatar from 'boring-avatars';
-import { AVATAR_COLORS } from '../../lib/constants';
+import ProjectAvatar from './ProjectAvatar';
 import { formatTokens as fmtTokens } from '../../lib/formatters';
 import { useTranslation } from '../../i18n/I18nProvider';
 import { IS_TAURI, IS_MACOS } from '../../lib/tauriEvents';
@@ -164,11 +163,10 @@ export default function Header({
             className="flex items-center gap-2 px-2 sm:px-3 py-1.5 rounded-lg hover:bg-surface-800 transition-colors min-w-0 max-w-full"
           >
             <div className="rounded-lg overflow-hidden flex-shrink-0">
-              <Avatar
+              <ProjectAvatar
                 size={24}
                 name={currentProject.icon_seed || currentProject.name}
-                variant={currentProject.icon || 'marble'}
-                colors={AVATAR_COLORS}
+                icon={currentProject.icon || 'marble'}
               />
             </div>
             <h1 className="text-sm sm:text-base font-semibold tracking-tight truncate">{currentProject.name}</h1>
@@ -225,11 +223,10 @@ export default function Header({
                         className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-surface-300 hover:bg-surface-700 transition-colors"
                       >
                         <div className="rounded-md overflow-hidden flex-shrink-0">
-                          <Avatar
+                          <ProjectAvatar
                             size={18}
                             name={p.icon_seed || p.name}
-                            variant={p.icon || 'marble'}
-                            colors={AVATAR_COLORS}
+                            icon={p.icon || 'marble'}
                           />
                         </div>
                         <span className="truncate">{p.name}</span>

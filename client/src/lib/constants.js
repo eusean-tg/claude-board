@@ -175,7 +175,7 @@ export function getTagColor(tag) {
 
 // ─── Avatar ───
 export const AVATAR_COLORS = ['#DA7756', '#c4624a', '#e5936f', '#2a2520', '#918678'];
-export const AVATAR_VARIANTS = ['marble', 'beam', 'pixel', 'sunset', 'ring', 'bauhaus'];
+export const AVATAR_VARIANTS = ['marble', 'beam', 'pixel', 'sunset', 'ring', 'bauhaus', 'openmarket'];
 
 // ─── Prose (dark markdown) ───
 const PROSE_BASE =
