@@ -6,7 +6,7 @@
  * Exposes task management tools to Claude via the Model Context Protocol.
  * Runs as a stdio server — Claude Code spawns it as a subprocess.
  *
- * Tools: list_projects, list_tasks, create_task, update_task, change_task_status,
+ * Tools: list_projects, list_project_roots, list_tasks, create_task, delegate_task, update_task, change_task_status,
  *        get_task_detail, delete_task, list_task_summary, list_artifacts, save_artifact,
  *        update_artifact, raise_blocker
  *
@@ -79,6 +79,22 @@ tool('list_projects', 'List Projects', 'List all projects with task counts and s
   return { content: [{ type: 'text', text: text || 'No projects found.' }] };
 });
 
+// ─── list_project_roots ───
+tool(
+  'list_project_roots',
+  'List Project Repositories',
+  'List every repository root in a project, including its numeric ID, path, access mode, and concurrency limit. Use these IDs when creating a multi-repository task.',
+  { project_id: z.number().describe('Project ID') },
+  async ({ project_id }) => {
+    const roots = await api(`/api/projects/${project_id}/roots`);
+    const lines = roots.map(
+      (root) =>
+        `[${root.id}] ${root.label || root.path} — ${root.access_mode}, ${root.is_primary ? 'project primary' : 'regular root'}, parallel limit: ${root.max_concurrent || 'inherits project'}`,
+    );
+    return { content: [{ type: 'text', text: lines.join('\n') || 'No repositories configured.' }] };
+  },
+);
+
 // ─── list_tasks ───
 tool(
   'list_tasks',
@@ -112,8 +128,21 @@ tool(
       .default('feature')
       .describe('Task type'),
     priority: z.number().min(0).max(3).optional().default(0).describe('Priority: 0=none, 1=low, 2=medium, 3=high'),
-    model: z.enum(['haiku', 'sonnet', 'opus']).optional().default('sonnet').describe('Claude model to use'),
+    model: z.string().optional().default('sonnet').describe('Claude or Codex model ID to use'),
+    thinking_effort: z
+      .enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+      .optional()
+      .default('medium')
+      .describe('Provider-compatible reasoning effort'),
     acceptance_criteria: z.string().optional().describe('Definition of done — what must be true when task completes'),
+    target_root_ids: z
+      .array(z.number())
+      .optional()
+      .describe('Writable repository root IDs this logical task may change, ordered with the coordinating repository first'),
+    reference_root_ids: z
+      .array(z.number())
+      .optional()
+      .describe('Additional repository root IDs available as read-only context'),
     parent_task_id: z
       .number()
       .optional()
@@ -122,7 +151,7 @@ tool(
       ),
     tags: z.array(z.string()).optional().describe('Tags/labels for the task (e.g. ["backend", "security"])'),
   },
-  async ({ project_id, title, description, task_type, priority, model, acceptance_criteria, parent_task_id, tags }) => {
+  async ({ project_id, title, description, task_type, priority, model, thinking_effort, acceptance_criteria, target_root_ids, reference_root_ids, parent_task_id, tags }) => {
     const task = await api(`/api/projects/${project_id}/tasks`, {
       method: 'POST',
       body: JSON.stringify({
@@ -131,7 +160,10 @@ tool(
         task_type: task_type || 'feature',
         priority: priority || 0,
         model: model || 'sonnet',
+        thinking_effort: thinking_effort || 'medium',
         acceptance_criteria: acceptance_criteria || '',
+        target_root_ids: target_root_ids || [],
+        reference_root_ids: reference_root_ids || [],
         parent_task_id: parent_task_id || null,
         tags: tags ? JSON.stringify(tags) : '[]',
       }),
@@ -141,7 +173,72 @@ tool(
       content: [
         {
           type: 'text',
-          text: `Task created: ${task.task_key || '#' + task.id} — "${task.title}" (${task.task_type}, ${task.model}, priority: ${task.priority})${parentInfo}`,
+          text: `Task created: ${task.task_key || '#' + task.id} — "${task.title}" (${task.task_type}, ${task.model}/${task.thinking_effort || 'medium'}, priority: ${task.priority}, repositories: ${(target_root_ids || []).join(', ') || 'project default'})${parentInfo}`,
+        },
+      ],
+    };
+  },
+);
+
+// ─── delegate_task ───
+tool(
+  'delegate_task',
+  'Delegate Project Work',
+  'Create a tracked, isolated Board task for long-running or repository-changing work and optionally start it immediately. A task is one logical outcome and may target multiple repositories.',
+  {
+    project_id: z.number().describe('Project ID'),
+    title: z.string().describe('Outcome-oriented task title'),
+    description: z.string().describe('Complete implementation/research instructions and relevant context'),
+    acceptance_criteria: z.string().describe('Observable definition of done'),
+    target_root_ids: z
+      .array(z.number())
+      .min(1)
+      .describe('Every writable repository root this job may change; first ID is the coordinating repository'),
+    reference_root_ids: z.array(z.number()).optional().describe('Read-only repository roots useful for context'),
+    task_type: z.enum(['feature', 'bugfix', 'refactor', 'docs', 'test', 'chore']).optional().default('feature'),
+    priority: z.number().min(0).max(3).optional().default(1),
+    model: z.string().optional().default('sonnet').describe('Claude or Codex model ID'),
+    thinking_effort: z
+      .enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+      .optional()
+      .default('high'),
+    start_immediately: z.boolean().optional().default(true),
+    tags: z.array(z.string()).optional(),
+  },
+  async ({ project_id, title, description, acceptance_criteria, target_root_ids, reference_root_ids, task_type, priority, model, thinking_effort, start_immediately, tags }) => {
+    const task = await api(`/api/projects/${project_id}/tasks`, {
+      method: 'POST',
+      body: JSON.stringify({
+        title,
+        description,
+        acceptance_criteria,
+        target_root_ids,
+        reference_root_ids: reference_root_ids || [],
+        task_type: task_type || 'feature',
+        priority: priority ?? 1,
+        model: model || 'sonnet',
+        thinking_effort: thinking_effort || 'high',
+        tags: tags ? JSON.stringify(tags) : '[]',
+      }),
+    });
+    let status = 'backlog';
+    let startNote = '';
+    if (start_immediately !== false) {
+      try {
+        await api(`/api/tasks/${task.id}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'in_progress' }),
+        });
+        status = 'in_progress';
+      } catch (error) {
+        startNote = ` The task was created but could not start: ${error.message}`;
+      }
+    }
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Delegated ${task.task_key || '#' + task.id}: "${task.title}" — ${status}; repositories: ${target_root_ids.join(', ')}; model: ${task.model}/${task.thinking_effort || thinking_effort}.${startNote}`,
         },
       ],
     };
@@ -159,7 +256,8 @@ tool(
     description: z.string().optional().describe('New description'),
     task_type: z.enum(['feature', 'bugfix', 'refactor', 'docs', 'test', 'chore']).optional().describe('New type'),
     priority: z.number().min(0).max(3).optional().describe('New priority'),
-    model: z.enum(['haiku', 'sonnet', 'opus']).optional().describe('New model'),
+    model: z.string().optional().describe('New Claude or Codex model ID'),
+    thinking_effort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
     acceptance_criteria: z.string().optional().describe('New acceptance criteria'),
   },
   async ({ task_id, ...updates }) => {
@@ -171,6 +269,7 @@ tool(
       task_type: updates.task_type || current.task_type,
       priority: updates.priority !== undefined ? updates.priority : current.priority,
       model: updates.model || current.model,
+      thinking_effort: updates.thinking_effort || current.thinking_effort,
       acceptance_criteria:
         updates.acceptance_criteria !== undefined ? updates.acceptance_criteria : current.acceptance_criteria,
     };

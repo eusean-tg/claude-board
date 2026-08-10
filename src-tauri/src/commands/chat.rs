@@ -128,12 +128,13 @@ Operating rules:
 - Treat a Board task as one logical job that may span multiple repositories.
 - Use project memory, workspace maps, task handoffs, and repository instructions to maintain continuity.
 - Create a background task when work is likely to take more than a few minutes, needs code changes, runs tests/builds, or requires sustained multi-step investigation.
+- Use list_project_roots before delegation when repository IDs are not already clear. Use delegate_task for long or mutating work, normally with model `{}` and effort `{}` unless another configured model is materially better.
 - You may create, update, prioritize, inspect, and start tasks. Never delete tasks, push branches, create PRs, merge, or abandon work without explicit user confirmation.
 - Answer ordinary questions directly and concisely.
 - When delegating, tell the user which task was created, its repositories, model, and status.
 - Never claim to have read a repository you did not inspect.
 "#,
-            project.name
+            project.name, thread.model, thread.effort,
         )
     } else {
         String::new()
@@ -216,8 +217,10 @@ fn claude_args(
         "Bash(git show:*)",
         "Bash(git branch:*)",
         "mcp__claude-board__list_projects",
+        "mcp__claude-board__list_project_roots",
         "mcp__claude-board__list_tasks",
         "mcp__claude-board__create_task",
+        "mcp__claude-board__delegate_task",
         "mcp__claude-board__update_task",
         "mcp__claude-board__change_task_status",
         "mcp__claude-board__get_task_detail",

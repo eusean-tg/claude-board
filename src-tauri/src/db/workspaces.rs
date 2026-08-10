@@ -400,12 +400,13 @@ pub fn context_envelope(db: &DbPool, project_id: i64, task_id: Option<i64>) -> S
             "workspace root"
         };
         out.push(format!(
-            "- **{}** [{}; {}]: `{}`",
+            "- **{}** (root_id: {}) [{}; {}]: `{}`",
             if root.label.is_empty() {
                 format!("Repository {}", root.id)
             } else {
                 root.label.clone()
             },
+            root.id,
             role,
             root.access_mode,
             root.path
