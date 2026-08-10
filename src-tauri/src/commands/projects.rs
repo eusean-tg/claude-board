@@ -55,6 +55,7 @@ pub fn create_project(
     circuit_breaker_threshold: Option<i64>,
     require_approval: Option<bool>,
     pr_provider: Option<String>,
+    workspace_roots: Option<Vec<db::workspaces::WorkspaceRootInput>>,
 ) -> Result<pq::Project, String> {
     let db = db::get_db();
     if name.trim().is_empty() {
@@ -80,6 +81,12 @@ pub fn create_project(
         permission_mode.as_deref(),
         allowed_tools.as_deref(),
     );
+    db::workspaces::replace_roots(
+        &db,
+        id,
+        workspace_roots.as_deref().unwrap_or(&[]),
+        working_dir.trim(),
+    )?;
 
     // Persist any settings the user chose at creation time. Each helper is only
     // called when at least one of its grouped fields is provided, so DB defaults
@@ -209,6 +216,7 @@ pub fn update_project(
     circuit_breaker_threshold: Option<i64>,
     require_approval: Option<bool>,
     pr_provider: Option<String>,
+    workspace_roots: Option<Vec<db::workspaces::WorkspaceRootInput>>,
 ) -> Result<pq::Project, String> {
     let db = db::get_db();
     let project = pq::get_by_id(&db, id).ok_or("Project not found")?;
@@ -228,6 +236,11 @@ pub fn update_project(
             .as_deref()
             .or(project.allowed_tools.as_deref()),
     );
+    if let Some(ref roots) = workspace_roots {
+        db::workspaces::replace_roots(&db, id, roots, &project.working_dir)?;
+    } else {
+        db::workspaces::ensure_legacy_root(&db, id, working_dir.as_deref().unwrap_or(&project.working_dir));
+    }
 
     if auto_queue.is_some() || max_concurrent.is_some() {
         pq::update_queue(

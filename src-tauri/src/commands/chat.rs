@@ -49,6 +49,7 @@ pub async fn chat_send(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let workspace_context = db::workspaces::context_envelope(&db, project_id, None);
 
     let system_context = format!(
         r#"You are Claude Board's AI assistant. You help users manage their development tasks.
@@ -58,6 +59,8 @@ pub async fn chat_send(
 - Tasks: {} total ({} running, {} queued, {} done, {} failed)
 
 ## Task List
+{}
+
 {}
 
 ## Rules
@@ -73,6 +76,7 @@ pub async fn chat_send(
         done.len(),
         failed.len(),
         task_summary,
+        workspace_context,
     );
 
     let prompt = format!("{}\n\n## User Message\n{}", system_context, message);

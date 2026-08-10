@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { Plus, Pencil, Trash2, Layers, Variable, Eye, ChevronLeft } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useTranslation } from '../../i18n/I18nProvider';
-import { TASK_TYPE_OPTIONS, EFFORT_OPTIONS } from '../../lib/constants';
+import { TASK_TYPE_OPTIONS, getEffortOptionsForModel, normalizeEffortForModel } from '../../lib/constants';
 import { useModels } from '../../lib/useModels';
+import { useModelPreferences } from '../../lib/useModelPreferences';
 import { useCrudResource } from '../../hooks/useCrudResource';
 import ModalShell from '../../components/ModalShell';
 import Spinner from '../../components/Spinner';
@@ -11,7 +12,6 @@ import EmptyState from '../../components/EmptyState';
 import InlineDeleteConfirm from '../../components/InlineDeleteConfirm';
 
 const TASK_TYPES = TASK_TYPE_OPTIONS;
-const EFFORTS = EFFORT_OPTIONS;
 
 function VariableEditor({ variables, onChange }) {
   const addVariable = () => {
@@ -128,6 +128,7 @@ function HighlightedTextarea({ value, onChange, placeholder, rows }) {
 
 function TemplateForm({ template, onSave, onCancel }) {
   const { models: MODELS } = useModels();
+  const { orderedModels } = useModelPreferences(MODELS);
   const [name, setName] = useState(template?.name || '');
   const [description, setDescription] = useState(template?.description || '');
   const [templateText, setTemplateText] = useState(template?.template || '');
@@ -141,6 +142,7 @@ function TemplateForm({ template, onSave, onCancel }) {
   const [taskType, setTaskType] = useState(template?.task_type || 'feature');
   const [model, setModel] = useState(template?.model || 'sonnet');
   const [thinkingEffort, setThinkingEffort] = useState(template?.thinking_effort || 'medium');
+  const efforts = getEffortOptionsForModel(model);
   const [showPreview, setShowPreview] = useState(false);
 
   const handleSubmit = (e) => {
@@ -214,10 +216,14 @@ function TemplateForm({ template, onSave, onCancel }) {
           <label className="text-xs text-surface-400 mb-1 block">Model</label>
           <select
             value={model}
-            onChange={(e) => setModel(e.target.value)}
+            onChange={(e) => {
+              const nextModel = e.target.value;
+              setModel(nextModel);
+              setThinkingEffort(normalizeEffortForModel(nextModel, thinkingEffort));
+            }}
             className="w-full px-2 py-1.5 bg-surface-800 border border-surface-700 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-claude"
           >
-            {MODELS.map((m) => (
+            {orderedModels.map((m) => (
               <option key={m.value} value={m.value}>
                 {m.label}
               </option>
@@ -231,7 +237,7 @@ function TemplateForm({ template, onSave, onCancel }) {
             onChange={(e) => setThinkingEffort(e.target.value)}
             className="w-full px-2 py-1.5 bg-surface-800 border border-surface-700 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-claude"
           >
-            {EFFORTS.map((e) => (
+            {efforts.map((e) => (
               <option key={e.value} value={e.value}>
                 {e.label}
               </option>

@@ -56,7 +56,7 @@ export const PRIORITY_COLORS = { 0: '', 1: 'border-l-yellow-500', 2: 'border-l-o
 export const PRIORITY_LABELS = ['', 'Low', 'Medium', 'High'];
 
 // ─── Models ───
-export const MODELS = ['haiku', 'sonnet', 'opus'];
+export const MODELS = ['haiku', 'sonnet', 'opus', 'claude-opus-5', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'];
 
 export const MODEL_OPTIONS = [
   { value: 'haiku', label: 'Haiku', color: 'bg-green-500/20 text-green-300' },
@@ -64,25 +64,78 @@ export const MODEL_OPTIONS = [
   { value: 'opus', label: 'Opus', color: 'bg-purple-500/20 text-purple-300' },
 ];
 
-export const MODEL_COLORS = { haiku: 'text-green-400', sonnet: 'text-blue-400', opus: 'text-purple-400' };
-export const MODEL_DOT_COLORS = { haiku: '#4ade80', sonnet: '#60a5fa', opus: '#c084fc' };
+export const MODEL_COLORS = {
+  haiku: 'text-green-400',
+  sonnet: 'text-blue-400',
+  opus: 'text-purple-400',
+  'claude-opus-5': 'text-purple-400',
+  'gpt-5.6-sol': 'text-orange-400',
+  'gpt-5.6-terra': 'text-cyan-400',
+  'gpt-5.6-luna': 'text-emerald-400',
+};
+export const MODEL_DOT_COLORS = {
+  haiku: '#4ade80',
+  sonnet: '#60a5fa',
+  opus: '#c084fc',
+  'claude-opus-5': '#c084fc',
+  'gpt-5.6-sol': '#fb923c',
+  'gpt-5.6-terra': '#22d3ee',
+  'gpt-5.6-luna': '#34d399',
+};
 export const MODEL_BG_ACTIVE = {
   haiku: 'bg-green-500/15 ring-green-500/30',
   sonnet: 'bg-blue-500/15 ring-blue-500/30',
   opus: 'bg-purple-500/15 ring-purple-500/30',
+  'claude-opus-5': 'bg-purple-500/15 ring-purple-500/30',
+  'gpt-5.6-sol': 'bg-orange-500/15 ring-orange-500/30',
+  'gpt-5.6-terra': 'bg-cyan-500/15 ring-cyan-500/30',
+  'gpt-5.6-luna': 'bg-emerald-500/15 ring-emerald-500/30',
 };
 
 // ─── Effort levels ───
-// Mirrors the values accepted by `claude --effort` (low / medium / high / xhigh / max).
-export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
-
-export const EFFORT_OPTIONS = [
+// Claude Code and Codex intentionally expose different ranges. Keep the
+// provider-specific lists separate so a saved task never offers an invalid
+// value for the selected runner.
+export const CLAUDE_EFFORT_OPTIONS = [
   { value: 'low', label: 'Low', color: 'bg-green-500/20 text-green-300' },
   { value: 'medium', label: 'Medium', color: 'bg-amber-500/20 text-amber-300' },
   { value: 'high', label: 'High', color: 'bg-orange-500/20 text-orange-300' },
   { value: 'xhigh', label: 'X-High', color: 'bg-red-500/20 text-red-300' },
   { value: 'max', label: 'Max', color: 'bg-fuchsia-500/20 text-fuchsia-300' },
 ];
+
+export const CODEX_EFFORT_OPTIONS = [
+  { value: 'minimal', label: 'Minimal', color: 'bg-sky-500/20 text-sky-300' },
+  { value: 'low', label: 'Low', color: 'bg-green-500/20 text-green-300' },
+  { value: 'medium', label: 'Medium', color: 'bg-amber-500/20 text-amber-300' },
+  { value: 'high', label: 'High', color: 'bg-orange-500/20 text-orange-300' },
+  { value: 'xhigh', label: 'X-High', color: 'bg-red-500/20 text-red-300' },
+];
+
+// Backwards-compatible export for older views; new selectors should use
+// getEffortOptionsForModel().
+export const EFFORT_OPTIONS = CLAUDE_EFFORT_OPTIONS;
+export const EFFORT_LEVELS = CLAUDE_EFFORT_OPTIONS.map((option) => option.value);
+
+export function isCodexModel(modelId) {
+  const id = String(modelId || '')
+    .trim()
+    .toLowerCase();
+  return id.startsWith('gpt-') || /^o[134]/.test(id) || id.startsWith('codex');
+}
+
+export function getEffortOptionsForModel(modelId) {
+  return isCodexModel(modelId) ? CODEX_EFFORT_OPTIONS : CLAUDE_EFFORT_OPTIONS;
+}
+
+export function normalizeEffortForModel(modelId, effort) {
+  const options = getEffortOptionsForModel(modelId);
+  if (options.some((option) => option.value === effort)) return effort;
+  // Preserve the strongest requested setting when crossing from Claude's Max
+  // to Codex, whose strongest supported value is X-High.
+  if (effort === 'max' && isCodexModel(modelId)) return 'xhigh';
+  return 'medium';
+}
 
 // ─── Token costs (USD per million tokens) ───
 // Fallback estimates only — the editable per-model costs from Settings → Models

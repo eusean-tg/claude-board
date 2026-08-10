@@ -67,10 +67,14 @@ export const api = {
   createProject: (data) => call('create_project', 'POST', '/api/projects', data, data),
   updateProject: (id, data) => call('update_project', 'PUT', `/api/projects/${id}`, { id, ...data }, data),
   deleteProject: (id) => call('delete_project', 'DELETE', `/api/projects/${id}`, { id }),
+  getWorkspaceRoots: (projectId) => call('get_workspace_roots', 'GET', `/api/projects/${projectId}/roots`, { projectId }),
+  setWorkspaceRoots: (projectId, roots) => call('set_workspace_roots', 'PUT', `/api/projects/${projectId}/roots`, { projectId, roots }, { roots }),
+  getProjectMemory: (projectId, limit = 50) => call('get_project_memory', 'GET', `/api/projects/${projectId}/memory?limit=${limit}`, { projectId, limit }),
 
   // ─── Tasks ───
   getTasks: (projectId) => call('get_tasks', 'GET', `/api/projects/${projectId}/tasks`, { projectId }),
   getTask: (id) => call('get_task', 'GET', `/api/tasks/${id}`, { id }),
+  getTaskReferenceRoots: (taskId) => call('get_task_reference_roots', 'GET', `/api/tasks/${taskId}/roots`, { taskId }),
   createTask: (projectId, data) =>
     call('create_task', 'POST', `/api/projects/${projectId}/tasks`, { projectId, ...data }, data),
   updateTask: (id, data) => call('update_task', 'PUT', `/api/tasks/${id}`, { id, ...data }, data),

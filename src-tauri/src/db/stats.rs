@@ -374,6 +374,46 @@ pub fn get_global_usage(db: &DbPool) -> GlobalUsage {
     .unwrap_or_default()
 }
 
+fn provider_filter(provider: &str) -> &'static str {
+    // Keep this in sync with AgentProvider::for_model and the client catalog.
+    // Historical Claude aliases (opus/sonnet/haiku) fall into the Claude side;
+    // explicit GPT, o-series and codex ids belong to Codex.
+    if provider == "codex" {
+        "(lower(COALESCE(NULLIF(model_used,''),NULLIF(model,''),'')) LIKE 'gpt-%' OR lower(COALESCE(NULLIF(model_used,''),NULLIF(model,''),'')) LIKE 'codex%' OR lower(COALESCE(NULLIF(model_used,''),NULLIF(model,''),'')) GLOB 'o[134]*')"
+    } else {
+        "NOT (lower(COALESCE(NULLIF(model_used,''),NULLIF(model,''),'')) LIKE 'gpt-%' OR lower(COALESCE(NULLIF(model_used,''),NULLIF(model,''),'')) LIKE 'codex%' OR lower(COALESCE(NULLIF(model_used,''),NULLIF(model,''),'')) GLOB 'o[134]*')"
+    }
+}
+
+pub fn get_provider_usage(db: &DbPool, provider: &str) -> GlobalUsage {
+    let conn = db.lock();
+    let sql = format!(
+        "SELECT SUM(COALESCE(input_tokens,0)),SUM(COALESCE(output_tokens,0)),SUM(COALESCE(cache_read_tokens,0)),SUM(COALESCE(cache_creation_tokens,0)),SUM(COALESCE(total_cost,0)),SUM(COALESCE(num_turns,0)),SUM(COALESCE(rate_limit_hits,0)),COUNT(CASE WHEN input_tokens>0 THEN 1 END),COUNT(*) FROM tasks WHERE deleted_at IS NULL AND {}",
+        provider_filter(provider)
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("get_provider_usage({}): {}", provider, e);
+            return GlobalUsage::default();
+        }
+    };
+    stmt.query_row([], |r| {
+        Ok(GlobalUsage {
+            input_tokens: r.get(0).ok(),
+            output_tokens: r.get(1).ok(),
+            cache_read: r.get(2).ok(),
+            cache_creation: r.get(3).ok(),
+            total_cost: r.get(4).ok(),
+            total_turns: r.get(5).ok(),
+            rate_limit_hits: r.get(6).ok(),
+            tasks_with_usage: r.get(7).ok(),
+            total_tasks: r.get(8).ok(),
+        })
+    })
+    .unwrap_or_default()
+}
+
 pub fn get_global_model_breakdown(db: &DbPool) -> Vec<GlobalModelRow> {
     let conn = db.lock();
     let mut stmt = match conn.prepare(
@@ -422,6 +462,37 @@ pub fn get_global_model_breakdown(db: &DbPool) -> Vec<GlobalModelRow> {
         }
     }
     map.into_values().collect()
+}
+
+pub fn get_provider_model_breakdown(db: &DbPool, provider: &str) -> Vec<GlobalModelRow> {
+    let conn = db.lock();
+    let sql = format!(
+        "SELECT COALESCE(NULLIF(model_used,''),NULLIF(model,''),'unknown') as model, COUNT(*) as tasks, SUM(COALESCE(input_tokens,0)) as input_tokens, SUM(COALESCE(output_tokens,0)) as output_tokens, SUM(COALESCE(total_cost,0)) as cost FROM tasks WHERE deleted_at IS NULL AND input_tokens>0 AND {} GROUP BY model ORDER BY cost DESC",
+        provider_filter(provider)
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("get_provider_model_breakdown({}): {}", provider, e);
+            return vec![];
+        }
+    };
+    let result = match stmt.query_map([], |r| {
+        Ok(GlobalModelRow {
+            model: r.get(0)?,
+            tasks: r.get(1)?,
+            input_tokens: r.get(2).ok(),
+            output_tokens: r.get(3).ok(),
+            cost: r.get(4).ok(),
+        })
+    }) {
+        Ok(rows) => rows.flatten().collect(),
+        Err(e) => {
+            log::error!("get_provider_model_breakdown({}): {}", provider, e);
+            vec![]
+        }
+    };
+    result
 }
 
 pub fn get_claude_limits(db: &DbPool) -> Option<ClaudeLimits> {
@@ -490,6 +561,36 @@ pub fn get_usage_timeline(db: &DbPool) -> Vec<UsageTimelinePoint> {
         Ok(rows) => rows.flatten().collect(),
         Err(e) => {
             log::error!("get_usage_timeline: {}", e);
+            vec![]
+        }
+    };
+    result
+}
+
+pub fn get_provider_usage_timeline(db: &DbPool, provider: &str) -> Vec<UsageTimelinePoint> {
+    let conn = db.lock();
+    let sql = format!(
+        "SELECT date(started_at) as day, SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) as tokens, SUM(COALESCE(total_cost,0)) as cost, COUNT(*) as tasks FROM tasks WHERE deleted_at IS NULL AND started_at IS NOT NULL AND started_at>=datetime('now','-30 days') AND {} GROUP BY day ORDER BY day",
+        provider_filter(provider)
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("get_provider_usage_timeline({}): {}", provider, e);
+            return vec![];
+        }
+    };
+    let result = match stmt.query_map([], |r| {
+        Ok(UsageTimelinePoint {
+            day: r.get(0)?,
+            tokens: r.get(1).ok(),
+            cost: r.get(2).ok(),
+            tasks: r.get(3)?,
+        })
+    }) {
+        Ok(rows) => rows.flatten().collect(),
+        Err(e) => {
+            log::error!("get_provider_usage_timeline({}): {}", provider, e);
             vec![]
         }
     };

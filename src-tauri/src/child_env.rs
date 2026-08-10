@@ -320,6 +320,31 @@ pub fn claude_command() -> std::process::Command {
     cmd
 }
 
+/// The `codex` program to spawn. Kept separate from `command("codex")` so task
+/// launches reuse the resolved path just as Claude launches do.
+pub fn codex_program() -> &'static str {
+    static PROGRAM: OnceLock<String> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let resolved = program("codex");
+        if resolved == "codex" {
+            log::warn!(
+                "no codex executable found on PATH or in the usual install locations; \
+                 spawning by bare name"
+            );
+        } else {
+            log::info!("resolved codex to {}", resolved);
+        }
+        resolved
+    })
+}
+
+/// [`command`] for `codex`, using the cached resolution.
+pub fn codex_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new(codex_program());
+    cmd.env("PATH", search_path());
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

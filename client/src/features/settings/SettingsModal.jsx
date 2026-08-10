@@ -24,13 +24,19 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
+  Star,
+  ArrowUp,
+  ArrowDown,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { formatTimeAgo } from '../../lib/formatters';
 import { useTranslation } from '../../i18n/I18nProvider';
 import { IS_TAURI } from '../../lib/tauriEvents';
-import { DEFAULT_EFFORT, DEFAULT_MODEL, EFFORT_OPTIONS } from '../../lib/constants';
+import { DEFAULT_EFFORT, DEFAULT_MODEL, getEffortOptionsForModel, normalizeEffortForModel } from '../../lib/constants';
 import { useModels, refreshModels } from '../../lib/useModels';
+import { useModelPreferences } from '../../lib/useModelPreferences';
+import PresetEditorModal from '../../components/PresetEditorModal';
 
 const TABS = [
   { key: 'general', icon: Settings, labelKey: 'settings.general' },
@@ -38,8 +44,6 @@ const TABS = [
   { key: 'notifications', icon: Bell, labelKey: 'settings.notifications' },
   { key: 'about', icon: Info, labelKey: 'settings.about' },
 ];
-
-const EFFORTS = EFFORT_OPTIONS.map((e) => ({ value: e.value, labelKey: `effort.${e.value}` }));
 
 function Toggle({ enabled, onChange, disabled }) {
   return (
@@ -75,6 +79,7 @@ function SettingRow({ icon: Icon, label, description, children }) {
 }
 
 function GeneralTab({ settings, onChange, t, models }) {
+  const efforts = getEffortOptionsForModel(settings.default_model);
   return (
     <div className="divide-y divide-surface-700/30">
       {IS_TAURI && (
@@ -112,7 +117,12 @@ function GeneralTab({ settings, onChange, t, models }) {
       <SettingRow icon={Brain} label={t('settings.defaultModel')} description={t('settings.defaultModelDesc')}>
         <select
           value={settings.default_model}
-          onChange={(e) => onChange('default_model', e.target.value)}
+          onChange={(e) => {
+            const model = e.target.value;
+            onChange('default_model', model);
+            const normalized = normalizeEffortForModel(model, settings.default_effort);
+            if (normalized !== settings.default_effort) onChange('default_effort', normalized);
+          }}
           className="bg-surface-700 border border-surface-600 rounded-lg px-3 py-1.5 text-xs text-surface-200 focus:outline-none focus:ring-1 focus:ring-claude"
         >
           {models.map((m) => (
@@ -130,9 +140,9 @@ function GeneralTab({ settings, onChange, t, models }) {
           onChange={(e) => onChange('default_effort', e.target.value)}
           className="bg-surface-700 border border-surface-600 rounded-lg px-3 py-1.5 text-xs text-surface-200 focus:outline-none focus:ring-1 focus:ring-claude"
         >
-          {EFFORTS.map((e) => (
+          {efforts.map((e) => (
             <option key={e.value} value={e.value}>
-              {t(e.labelKey)}
+              {e.label}
             </option>
           ))}
         </select>
@@ -226,14 +236,18 @@ function NotificationsTab({ settings, onChange, t }) {
 // SQLite datetimes use a space separator, which WebKit refuses to parse.
 const isoish = (ts) => String(ts).replace(' ', 'T');
 
-function ModelsTab({ t, models }) {
-  const synced = models.filter((m) => m.source === 'upstream');
-  const customs = models.filter((m) => m.source === 'custom');
+function ModelsTab({ t, models, preferences }) {
+  const { favorites, presets, orderedModels, toggleFavorite, moveModel, savePresets } = preferences;
+  // Provider defaults behave like synced rows: they can be edited into a
+  // custom override or hidden with a tombstone, but have no custom row yet.
+  const synced = orderedModels.filter((m) => m.source !== 'custom');
+  const customs = orderedModels.filter((m) => m.source === 'custom');
   const [editing, setEditing] = useState(null); // null | 'new' | { id, ...row }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [syncedAt, setSyncedAt] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const [presetEditor, setPresetEditor] = useState(null);
 
   useEffect(() => {
     api
@@ -429,6 +443,100 @@ function ModelsTab({ t, models }) {
 
   return (
     <div className="space-y-5">
+      <div className="space-y-2">
+        <div>
+          <div className="text-xs uppercase tracking-wide text-surface-500 font-semibold">Picker order & favorites</div>
+          <div className="text-[11px] text-surface-600 mt-0.5">
+            This order is shared by new tasks, planning, projects, and templates.
+          </div>
+        </div>
+        <div className="space-y-1 max-h-52 overflow-y-auto pr-1">
+          {orderedModels.map((item, index) => (
+            <div
+              key={item.value}
+              className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-surface-800/40 border border-surface-700/30"
+            >
+              <button
+                type="button"
+                onClick={() => toggleFavorite(item.value).catch((e) => setError(e?.message || String(e)))}
+                title={favorites.includes(item.value) ? 'Remove favorite' : 'Add favorite'}
+                className={
+                  favorites.includes(item.value) ? 'text-amber-400' : 'text-surface-600 hover:text-surface-300'
+                }
+              >
+                <Star size={13} fill={favorites.includes(item.value) ? 'currentColor' : 'none'} />
+              </button>
+              <span className="text-xs text-surface-300 flex-1 truncate">{item.label}</span>
+              <span className="text-[9px] text-surface-600 font-mono truncate max-w-32">{item.value}</span>
+              <button
+                type="button"
+                disabled={index === 0}
+                onClick={() => moveModel(item.value, -1).catch((e) => setError(e?.message || String(e)))}
+                className="p-1 text-surface-500 hover:text-surface-200 disabled:opacity-20"
+                title="Move up"
+              >
+                <ArrowUp size={11} />
+              </button>
+              <button
+                type="button"
+                disabled={index === orderedModels.length - 1}
+                onClick={() => moveModel(item.value, 1).catch((e) => setError(e?.message || String(e)))}
+                className="p-1 text-surface-500 hover:text-surface-200 disabled:opacity-20"
+                title="Move down"
+              >
+                <ArrowDown size={11} />
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="space-y-2 pt-4 border-t border-surface-700/30">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-1.5 text-xs uppercase tracking-wide text-surface-500 font-semibold">
+              <SlidersHorizontal size={12} /> Quick presets
+            </div>
+            <div className="mt-0.5 text-[11px] text-surface-600">
+              One-click combinations for tasks and planning. Effort follows the preset's provider.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPresetEditor({ manage: true })}
+            className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md bg-claude/20 hover:bg-claude/30 text-claude"
+          >
+            <Plus size={11} /> Manage presets
+          </button>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+          {presets.map((preset) => (
+            <div key={preset.id} className="rounded-lg bg-surface-800/50 border border-surface-700/40 px-3 py-2">
+              <div className="text-xs font-medium text-surface-300 truncate">{preset.name}</div>
+              <div className="mt-0.5 text-[10px] text-surface-600 truncate">
+                {orderedModels.find((item) => item.value === preset.model)?.label || preset.model} · {preset.effort} ·{' '}
+                {preset.granularity}
+              </div>
+            </div>
+          ))}
+        </div>
+        {presets.length === 0 && (
+          <div className="rounded-lg border border-dashed border-surface-700/50 px-3 py-4 text-center text-[11px] text-surface-600">
+            No presets yet. Add one to reuse your preferred model, effort, and planning detail.
+          </div>
+        )}
+      </div>
+
+      {presetEditor && (
+        <PresetEditorModal
+          models={orderedModels}
+          presets={presets}
+          savePresets={savePresets}
+          manage
+          onClose={() => setPresetEditor(null)}
+        />
+      )}
+
       <div>
         <div className="flex items-center justify-between mb-2">
           <div className="text-xs uppercase tracking-wide text-surface-500 font-semibold">
@@ -689,6 +797,9 @@ const DEFAULT_SETTINGS = {
   notify_blocker_raised: true,
   sound_enabled: true,
   auto_open_terminal: false,
+  model_favorites: [],
+  model_order: [],
+  quick_presets: [],
 };
 
 export default function SettingsModal({ onClose }) {
@@ -698,6 +809,7 @@ export default function SettingsModal({ onClose }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const { models } = useModels();
+  const modelPreferences = useModelPreferences(models);
 
   useEffect(() => {
     loadSettings();
@@ -752,6 +864,7 @@ export default function SettingsModal({ onClose }) {
             {saving && <span className="text-[10px] text-surface-500 animate-pulse">{t('common.saving')}</span>}
             <button
               onClick={onClose}
+              aria-label="Close settings"
               className="p-1.5 rounded-lg text-surface-400 hover:text-surface-200 hover:bg-surface-800 transition-colors"
             >
               <X size={16} />
@@ -786,8 +899,10 @@ export default function SettingsModal({ onClose }) {
             <div className="flex items-center justify-center py-12 text-surface-500 text-sm">{t('common.loading')}</div>
           ) : (
             <>
-              {tab === 'general' && <GeneralTab settings={settings} onChange={handleChange} t={t} models={models} />}
-              {tab === 'models' && <ModelsTab t={t} models={models} />}
+              {tab === 'general' && (
+                <GeneralTab settings={settings} onChange={handleChange} t={t} models={modelPreferences.orderedModels} />
+              )}
+              {tab === 'models' && <ModelsTab t={t} models={models} preferences={modelPreferences} />}
               {tab === 'notifications' && <NotificationsTab settings={settings} onChange={handleChange} t={t} />}
               {tab === 'about' && <AboutTab t={t} />}
             </>

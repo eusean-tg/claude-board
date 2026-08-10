@@ -19,7 +19,7 @@ import { formatTokens } from '../../lib/formatters';
 import { useTranslation } from '../../i18n/I18nProvider';
 import LanguageSelector from '../../i18n/LanguageSelector';
 import { IS_TAURI, IS_MACOS } from '../../lib/tauriEvents';
-import ClaudeManager from '../claude-manager/ClaudeManager';
+import ProviderManager from '../providers/ProviderManager';
 import { MiniStatusBar } from './MiniStatusBar';
 import { ProjectCard } from './ProjectCard';
 import { ProjectListRow } from './ProjectListRow';
@@ -64,11 +64,11 @@ function DashHeader({ t, dashTab, setDashTab, onNewProject, onOpenSettings }) {
             </button>
             {IS_TAURI && (
               <button
-                onClick={() => setDashTab('claude-manager')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${dashTab === 'claude-manager' ? 'bg-claude/15 text-claude' : 'text-surface-500 hover:text-surface-300 hover:bg-surface-800/50'}`}
+                onClick={() => setDashTab('providers')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${dashTab === 'providers' ? 'bg-claude/15 text-claude' : 'text-surface-500 hover:text-surface-300 hover:bg-surface-800/50'}`}
               >
                 <Bot size={12} className="inline mr-1.5 -mt-0.5" />
-                {t('cm.title')}
+                AI Providers
               </button>
             )}
           </div>
@@ -196,7 +196,7 @@ export default function Dashboard({ projects, onSelectProject, onNewProject, onO
     };
   }, [summary]);
 
-  if (dashTab === 'claude-manager' && IS_TAURI) {
+  if (dashTab === 'providers' && IS_TAURI) {
     return (
       <div className="h-full overflow-y-auto">
         <div className="max-w-5xl mx-auto px-6 py-8">
@@ -207,7 +207,7 @@ export default function Dashboard({ projects, onSelectProject, onNewProject, onO
             onNewProject={onNewProject}
             onOpenSettings={onOpenSettings}
           />
-          <ClaudeManager />
+          <ProviderManager />
         </div>
       </div>
     );

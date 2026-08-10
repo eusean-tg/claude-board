@@ -1,14 +1,34 @@
 import { useState, useEffect } from 'react';
 import { api } from './api';
+import { isCodexModel } from './constants';
 
 // Last-resort list for a session with no backend (plain `vite` dev, before the
 // Tauri commands exist). The desktop app always gets its catalog from
 // `list_models`, which syncs from models.dev, so this stays deliberately tiny —
-// three aliases that track the latest release and never need editing.
+// explicit recommended models plus compatibility aliases.
 const BUILTIN_FALLBACK = [
-  { value: 'haiku', label: 'Haiku (latest)', source: 'upstream', color: 'bg-green-500/20 text-green-300' },
-  { value: 'sonnet', label: 'Sonnet (latest)', source: 'upstream', color: 'bg-blue-500/20 text-blue-300' },
-  { value: 'opus', label: 'Opus (latest)', source: 'upstream', color: 'bg-purple-500/20 text-purple-300' },
+  { value: 'haiku', label: 'Haiku (Claude CLI alias)', source: 'upstream', color: 'bg-green-500/20 text-green-300' },
+  { value: 'sonnet', label: 'Sonnet (Claude CLI alias)', source: 'upstream', color: 'bg-blue-500/20 text-blue-300' },
+  { value: 'opus', label: 'Opus (Claude CLI alias)', source: 'upstream', color: 'bg-purple-500/20 text-purple-300' },
+  { value: 'claude-opus-5', label: 'Claude Opus 5', source: 'builtin', color: 'bg-purple-500/20 text-purple-300' },
+  {
+    value: 'gpt-5.6-sol',
+    label: 'GPT-5.6 Sol (Codex recommended)',
+    source: 'builtin',
+    color: 'bg-orange-500/20 text-orange-300',
+  },
+  {
+    value: 'gpt-5.6-terra',
+    label: 'GPT-5.6 Terra (Codex balanced)',
+    source: 'builtin',
+    color: 'bg-cyan-500/20 text-cyan-300',
+  },
+  {
+    value: 'gpt-5.6-luna',
+    label: 'GPT-5.6 Luna (Codex fast)',
+    source: 'builtin',
+    color: 'bg-emerald-500/20 text-emerald-300',
+  },
 ];
 
 // Module-level cache, shared across all useModels() callers.
@@ -98,11 +118,21 @@ export function getModelCosts(modelId, models) {
 // unrecognized id still renders a readable badge.
 export function modelFamilyColor(modelId) {
   const id = String(modelId || '');
+  if (id.includes('5.6-sol')) return 'bg-orange-500/20 text-orange-300';
+  if (id.includes('5.6-terra')) return 'bg-cyan-500/20 text-cyan-300';
+  if (id.includes('5.6-luna')) return 'bg-emerald-500/20 text-emerald-300';
+  if (id.startsWith('gpt-') || /^o[134]/.test(id) || id.startsWith('codex')) {
+    return 'bg-orange-500/20 text-orange-300';
+  }
   if (id.includes('opus')) return 'bg-purple-500/20 text-purple-300';
   if (id.includes('sonnet')) return 'bg-blue-500/20 text-blue-300';
   if (id.includes('haiku')) return 'bg-green-500/20 text-green-300';
   if (id.includes('fable')) return 'bg-amber-500/20 text-amber-300';
   return 'bg-surface-700/50 text-surface-300';
+}
+
+export function getModelProvider(modelId) {
+  return isCodexModel(modelId) ? 'codex' : 'claude';
 }
 
 export function getModelColor(modelId, models) {

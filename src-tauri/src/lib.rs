@@ -303,6 +303,10 @@ pub fn run() {
             commands::projects::delete_project,
             commands::projects::get_project_groups,
             commands::projects::reset_circuit_breaker,
+            commands::workspaces::get_workspace_roots,
+            commands::workspaces::set_workspace_roots,
+            commands::workspaces::get_task_reference_roots,
+            commands::workspaces::get_project_memory,
             // Tasks
             commands::tasks::get_tasks,
             commands::tasks::get_task,

@@ -46,6 +46,7 @@ pub fn start_planning(
         context.as_deref().unwrap_or(""),
         &project,
         &granularity,
+        &db::workspaces::context_envelope(&db, project_id, None),
     );
     let mut args = vec![
         "-p".to_string(),
@@ -439,6 +440,20 @@ pub fn approve_plan(
         .unwrap_or_else(|| "plan:unnamed".into());
 
     let mut created = Vec::new();
+    let workspace_roots = db::workspaces::list_roots(&db, project_id);
+    let default_root_id = workspace_roots.iter().find(|root| root.is_primary).or_else(|| workspace_roots.first()).map(|root| root.id);
+    let resolve_root = |value: Option<&serde_json::Value>| -> Option<i64> {
+        let value = value?;
+        if let Some(id) = value.as_i64() {
+            return workspace_roots.iter().any(|root| root.id == id).then_some(id);
+        }
+        let requested = value.as_str()?.trim();
+        workspace_roots.iter().find(|root| {
+            root.label.eq_ignore_ascii_case(requested)
+                || root.path == requested
+                || std::path::Path::new(&root.path).file_name().and_then(|name| name.to_str()).map(|name| name.eq_ignore_ascii_case(requested)).unwrap_or(false)
+        }).map(|root| root.id)
+    };
     for t in &tasks {
         // Merge plan tag with any proposal-level tags
         let mut task_tags = vec![plan_tag.clone()];
@@ -470,6 +485,12 @@ pub fn approve_plan(
             None,
             Some(&tags_json),
         );
+        let primary_root_id = resolve_root(t.get("repository")).or(default_root_id);
+        let reference_root_ids: Vec<i64> = t.get("reference_repositories")
+            .and_then(|value| value.as_array())
+            .map(|values| values.iter().filter_map(|value| resolve_root(Some(value))).filter(|id| Some(*id) != primary_root_id).collect())
+            .unwrap_or_default();
+        db::workspaces::set_task_roots(&db, id, primary_root_id, &reference_root_ids)?;
         if let Some(task) = tq::get_by_id(&db, id) {
             app.emit("task:created", &task).ok();
             created.push(task);
@@ -546,6 +567,7 @@ fn build_planning_prompt(
     context: &str,
     project: &pq::Project,
     granularity: &str,
+    workspace_context: &str,
 ) -> String {
     let (count, style) = match granularity {
         "high-level" => ("3-5", "Create FEW large tasks (3-5 maximum). Each task should be a major milestone. Include sub-steps as bullet points."),
@@ -559,6 +581,8 @@ fn build_planning_prompt(
 ## Project
 - **Name:** {}
 - **Working Directory:** {}
+
+{}
 
 ## Planning Request
 {}
@@ -606,6 +630,8 @@ You MUST end your response with exactly one JSON code block in this format:
       "task_type": "feature|bugfix|refactor|docs|test|chore",
       "priority": 0,
       "acceptance_criteria": "Concrete, verifiable definition of done (e.g. 'The /api/users endpoint returns 401 for unauthenticated requests')",
+      "repository": "Exact workspace root label for the one repository this task may modify",
+      "reference_repositories": ["Exact labels of other workspace roots this task may inspect read-only"],
       "checkpoint_type": "auto|human-verify|decision|human-action"
     }}
   ],
@@ -619,16 +645,20 @@ You MUST end your response with exactly one JSON code block in this format:
 - **task_type**: One of `feature`, `bugfix`, `refactor`, `docs`, `test`, `chore`
 - **priority**: 0 (highest) to 3 (lowest), following the guidelines above
 - **acceptance_criteria**: Testable condition that proves the task is complete
+- **repository**: Required target repository. Use an exact label from Workspace Context. A task modifies exactly one repository.
+- **reference_repositories**: Optional exact workspace root labels that this task needs to inspect but must not modify.
 - **checkpoint_type**: One of `auto` (default, fully automated), `human-verify` (AI implements, human verifies), `decision` (human chooses between options), `human-action` (human must perform non-automatable action)
 - **dependencies**: Array of `[parentIndex, childIndex]` pairs. `[0, 1]` means task 1 depends on task 0. Tasks with no dependency edges run in parallel.
 
 ### Rules
 - Create {} tasks
 - Every description must be self-contained — assume the implementing agent has no context beyond the task itself and access to the codebase
+- Split changes spanning multiple repositories into separate repository-scoped tasks and connect them with dependencies. Never assign one task to modify multiple repositories.
 - Maximize parallel execution: only add dependency edges where strictly required
 - Each task must be independently executable once its dependencies are complete"#,
         project.name,
         project.working_dir,
+        workspace_context,
         topic.trim(),
         if context.is_empty() {
             String::new()

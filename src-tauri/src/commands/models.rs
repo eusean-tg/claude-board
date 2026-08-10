@@ -11,24 +11,24 @@ pub use crate::services::model_catalog::ModelEntry;
 /// Tuple shape: `(model_id, label, tailwind_color, input_cost, output_cost)`.
 pub fn default_seed_models() -> Vec<(&'static str, &'static str, &'static str, f64, f64)> {
     vec![
-        // ── Aliases (track latest) ──
+        // ── Claude CLI aliases ──
         (
             "haiku",
-            "Haiku (latest)",
+            "Haiku (Claude CLI alias)",
             "bg-green-500/20 text-green-300",
             1.0,
             5.0,
         ),
         (
             "sonnet",
-            "Sonnet (latest)",
+            "Sonnet (Claude CLI alias)",
             "bg-blue-500/20 text-blue-300",
             3.0,
             15.0,
         ),
         (
             "opus",
-            "Opus (latest)",
+            "Opus (Claude CLI alias)",
             "bg-purple-500/20 text-purple-300",
             5.0,
             25.0,
@@ -93,6 +93,65 @@ pub fn default_seed_models() -> Vec<(&'static str, &'static str, &'static str, f
     ]
 }
 
+/// Models that are part of the application contract rather than the Anthropic
+/// models.dev feed. They are merged into both a fresh upstream cache and the
+/// offline fallback, so Codex never disappears after a successful Claude sync.
+fn required_builtin_models() -> Vec<ModelEntry> {
+    vec![
+        ModelEntry {
+            value: "claude-opus-5".into(),
+            label: "Claude Opus 5".into(),
+            color: Some("bg-purple-500/20 text-purple-300".into()),
+            source: "builtin".into(),
+            input_cost_per_mtok: Some(5.0),
+            output_cost_per_mtok: Some(25.0),
+            custom_id: None,
+            sort_order: -790,
+        },
+        ModelEntry {
+            value: "gpt-5.6-sol".into(),
+            label: "GPT-5.6 Sol (Codex recommended)".into(),
+            color: Some("bg-orange-500/20 text-orange-300".into()),
+            source: "builtin".into(),
+            // Codex CLI commonly uses a ChatGPT subscription, so per-token API
+            // prices would be misleading in the board's estimate widget.
+            input_cost_per_mtok: None,
+            output_cost_per_mtok: None,
+            custom_id: None,
+            sort_order: -780,
+        },
+        ModelEntry {
+            value: "gpt-5.6-terra".into(),
+            label: "GPT-5.6 Terra (Codex balanced)".into(),
+            color: Some("bg-cyan-500/20 text-cyan-300".into()),
+            source: "builtin".into(),
+            input_cost_per_mtok: None,
+            output_cost_per_mtok: None,
+            custom_id: None,
+            sort_order: -779,
+        },
+        ModelEntry {
+            value: "gpt-5.6-luna".into(),
+            label: "GPT-5.6 Luna (Codex fast)".into(),
+            color: Some("bg-emerald-500/20 text-emerald-300".into()),
+            source: "builtin".into(),
+            input_cost_per_mtok: None,
+            output_cost_per_mtok: None,
+            custom_id: None,
+            sort_order: -778,
+        },
+    ]
+}
+
+fn with_required_builtins(mut rows: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    for builtin in required_builtin_models() {
+        if !rows.iter().any(|row| row.value == builtin.value) {
+            rows.push(builtin);
+        }
+    }
+    rows
+}
+
 /// Upstream ∪ custom. A custom row overrides the upstream row with the same id,
 /// and a tombstoned id is hidden unless the user has since re-added it as a
 /// custom row. Result is ordered by `sort_order`, then id, so the list is stable.
@@ -118,7 +177,7 @@ pub fn merge_catalog(
 
 /// Compiled-in catalog used only until the first successful sync.
 pub fn fallback_models() -> Vec<ModelEntry> {
-    default_seed_models()
+    let rows = default_seed_models()
         .into_iter()
         .enumerate()
         .map(|(i, (model_id, label, color, input, output))| ModelEntry {
@@ -131,7 +190,8 @@ pub fn fallback_models() -> Vec<ModelEntry> {
             custom_id: None,
             sort_order: (i as i64) * 10,
         })
-        .collect()
+        .collect();
+    with_required_builtins(rows)
 }
 
 #[tauri::command]
@@ -159,7 +219,7 @@ pub fn list_models() -> Result<Vec<ModelEntry>, String> {
     let upstream = if upstream.is_empty() && custom.is_empty() {
         fallback_models()
     } else {
-        upstream
+        with_required_builtins(upstream)
     };
 
     Ok(merge_catalog(upstream, custom, &tombstones))
@@ -369,6 +429,29 @@ mod merge_tests {
     fn empty_upstream_still_returns_custom_rows() {
         let out = merge_catalog(vec![], vec![row("my-model", "custom", 5)], &[]);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn required_models_include_explicit_opus_5_and_codex_defaults() {
+        let rows = with_required_builtins(vec![row("sonnet", "upstream", 0)]);
+        let ids: Vec<&str> = rows.iter().map(|row| row.value.as_str()).collect();
+
+        assert!(ids.contains(&"claude-opus-5"));
+        assert!(ids.contains(&"gpt-5.6-sol"));
+        assert!(ids.contains(&"gpt-5.6-terra"));
+        assert!(ids.contains(&"gpt-5.6-luna"));
+        assert_eq!(ids.iter().filter(|id| **id == "sonnet").count(), 1);
+    }
+
+    #[test]
+    fn required_models_do_not_duplicate_a_synced_opus_5() {
+        let rows = with_required_builtins(vec![row("claude-opus-5", "upstream", 0)]);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.value == "claude-opus-5")
+                .count(),
+            1
+        );
     }
 }
 

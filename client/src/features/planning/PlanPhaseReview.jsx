@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { Clock, ChevronDown, ChevronRight, Brain, ListChecks, Trash2, Terminal, GitBranch } from 'lucide-react';
+import { Clock, ChevronDown, ChevronRight, Brain, ListChecks, Trash2, Terminal, GitBranch, FolderGit2 } from 'lucide-react';
 import { TYPE_COLORS } from '../../lib/constants';
 import { PRIORITY_COLORS } from './planningConstants';
 import { PRIORITY_LABELS } from '../../lib/constants';
@@ -157,6 +157,11 @@ export function PlanPhaseReview({
                       <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${typeColor}`}>
                         {task.task_type}
                       </span>
+                      {task.repository && (
+                        <span className="flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-400">
+                          <FolderGit2 size={10} /> {task.repository}
+                        </span>
+                      )}
                       {task.priority > 0 && (
                         <span className={`text-[10px] font-medium ${PRIORITY_COLORS[task.priority]}`}>
                           {PRIORITY_LABELS[task.priority]}

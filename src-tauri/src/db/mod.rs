@@ -21,6 +21,7 @@ pub mod tasks;
 pub mod templates;
 pub mod webhooks;
 pub mod workflows;
+pub mod workspaces;
 
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;

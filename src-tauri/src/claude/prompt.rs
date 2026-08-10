@@ -68,6 +68,7 @@ pub fn build_prompt(
     parent_contexts: &[(String, String)],
     template: Option<&Template>,
     project: Option<&Project>,
+    workspace_context: &str,
 ) -> String {
     let mut parts = Vec::new();
     let is_revision = !revisions.is_empty();
@@ -159,6 +160,10 @@ pub fn build_prompt(
             parts.push(s.content.clone());
             parts.push(String::new());
         }
+    }
+
+    if !workspace_context.is_empty() {
+        parts.push(format!("\n{}", workspace_context));
     }
 
     if !attachments.is_empty() {
@@ -336,7 +341,7 @@ mod tests {
             "title": "Do the thing",
         }))
         .unwrap();
-        build_prompt(&task, &[], &[], &[], &[], None, 1, &[], None, None)
+        build_prompt(&task, &[], &[], &[], &[], None, 1, &[], None, None, "")
     }
 
     fn artifact_ref(title: &str, kind: &str, path: &str) -> ArtifactRef {

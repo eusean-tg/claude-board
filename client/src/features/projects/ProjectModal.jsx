@@ -23,14 +23,19 @@ import {
   ChevronRight,
   ShieldBan,
   BadgeCheck,
+  Plus,
+  Trash2,
+  Star,
+  History,
 } from 'lucide-react';
 import Avatar from 'boring-avatars';
-import { AVATAR_VARIANTS, AVATAR_COLORS, EFFORT_OPTIONS } from '../../lib/constants';
+import { AVATAR_VARIANTS, AVATAR_COLORS, getEffortOptionsForModel, normalizeEffortForModel } from '../../lib/constants';
 import { useTranslation } from '../../i18n/I18nProvider';
 import { api } from '../../lib/api';
 import { IS_TAURI } from '../../lib/tauriEvents';
 import { useGitRepoStatus } from '../../lib/useGitRepoStatus';
 import { useModels } from '../../lib/useModels';
+import { useModelPreferences } from '../../lib/useModelPreferences';
 
 const PERMISSION_MODES = [
   {
@@ -64,6 +69,7 @@ const NAV_ITEMS = [
   { id: 'automation', label: 'Automation', icon: Workflow },
   { id: 'engine', label: 'Engine', icon: Cog },
   { id: 'github', label: 'GitHub', icon: Github },
+  { id: 'memory', label: 'Project Memory', icon: History },
 ];
 
 export default function ProjectModal({ project, onSubmit, onClose }) {
@@ -72,6 +78,14 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
   const [name, setName] = useState(project?.name || '');
   const [slug, setSlug] = useState(project?.slug || '');
   const [workingDir, setWorkingDir] = useState(project?.working_dir || '');
+  const [workspaceRoots, setWorkspaceRoots] = useState(() => [{
+    id: null,
+    path: project?.working_dir || '',
+    label: 'Primary',
+    is_primary: true,
+    access_mode: 'write',
+  }]);
+  const [memoryEntries, setMemoryEntries] = useState([]);
   const [icon, setIcon] = useState(project?.icon || 'marble');
   const [iconSeed, setIconSeed] = useState(project?.icon_seed || '');
   const [permissionMode, setPermissionMode] = useState(project?.permission_mode || 'auto-accept');
@@ -113,6 +127,7 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
     enabled: IS_TAURI,
   });
   const { models: availableModels } = useModels();
+  const { orderedModels: preferredModels } = useModelPreferences(availableModels);
   const isGitRepo = gitStatus?.isRepo === true;
   // Until the probe completes (or in web mode where we can't probe) treat as repo
   // to avoid flashing the warning. In Tauri the probe is fast.
@@ -120,6 +135,30 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
   const gitDisabled = !gitGateUnknown && !isGitRepo;
   const [gitInitBusy, setGitInitBusy] = useState(false);
   const [gitInitError, setGitInitError] = useState(null);
+
+  useEffect(() => {
+    if (!project?.id) return;
+    api.getWorkspaceRoots(project.id).then((roots) => {
+      if (!roots?.length) return;
+      setWorkspaceRoots(roots);
+      const primary = roots.find((root) => root.is_primary) || roots[0];
+      setWorkingDir(primary.path);
+    }).catch(() => {});
+    api.getProjectMemory(project.id, 50).then(setMemoryEntries).catch(() => setMemoryEntries([]));
+  }, [project?.id]);
+
+  const updateWorkspaceRoot = (index, changes) => {
+    setWorkspaceRoots((roots) => roots.map((root, rootIndex) => {
+      if (changes.is_primary) {
+        if (rootIndex === index) return { ...root, ...changes, is_primary: true, access_mode: 'write' };
+        return { ...root, is_primary: false };
+      }
+      return rootIndex === index ? { ...root, ...changes } : root;
+    }));
+    if (changes.is_primary || (workspaceRoots[index]?.is_primary && changes.path !== undefined)) {
+      setWorkingDir(changes.path ?? workspaceRoots[index]?.path ?? '');
+    }
+  };
 
   // Force git automation toggles off when the working dir is confirmed non-repo.
   useEffect(() => {
@@ -194,6 +233,14 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
         name: name.trim(),
         slug: slug.trim(),
         workingDir: workingDir.trim(),
+        workspaceRoots: workspaceRoots.filter((root) => root.path.trim()).map((root, index) => ({
+          id: root.id || null,
+          path: root.path.trim(),
+          label: root.label?.trim() || '',
+          isPrimary: !!root.is_primary,
+          accessMode: root.is_primary ? 'write' : (root.access_mode || 'read'),
+          sortOrder: index,
+        })),
         icon,
         iconSeed,
         permissionMode,
@@ -357,33 +404,56 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
                         />
                       </Field>
                     </div>
-                    <Field label={t('projectModal.workingDir')} hint={t('projectModal.workingDirHint')}>
-                      <div className="flex gap-2">
-                        <input
-                          value={workingDir}
-                          onChange={(e) => setWorkingDir(e.target.value)}
-                          placeholder="/home/user/projects/my-project"
-                          className="input-field font-mono flex-1"
-                          required
-                        />
-                        {IS_TAURI && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              try {
-                                const { open } = await import('@tauri-apps/plugin-dialog');
-                                const selected = await open({ directory: true, multiple: false });
-                                if (selected) setWorkingDir(selected);
-                              } catch (e) {
-                                console.error('Failed to open folder picker:', e);
-                              }
-                            }}
-                            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-surface-800 border border-surface-700 text-surface-400 hover:text-surface-100 hover:bg-surface-700 transition-colors whitespace-nowrap"
-                          >
-                            <FolderOpen size={13} />
-                            {t('projectModal.browse')}
-                          </button>
-                        )}
+                    <Field label="Workspace roots" hint="Add repositories from anywhere on disk. Each task chooses one writable target and may reference the others.">
+                      <div className="space-y-2">
+                        {workspaceRoots.map((root, index) => (
+                          <div key={root.id || `new-${index}`} className="rounded-lg border border-surface-800 bg-surface-900/60 p-2.5 space-y-2">
+                            <div className="flex gap-2">
+                              <input
+                                value={root.label || ''}
+                                onChange={(e) => updateWorkspaceRoot(index, { label: e.target.value })}
+                                placeholder="Repository label"
+                                className="input-field w-36"
+                              />
+                              <input
+                                value={root.path}
+                                onChange={(e) => updateWorkspaceRoot(index, { path: e.target.value })}
+                                placeholder="/home/user/projects/repository"
+                                className="input-field font-mono flex-1"
+                                required={root.is_primary}
+                              />
+                              {IS_TAURI && (
+                                <button type="button" onClick={async () => {
+                                  try {
+                                    const { open } = await import('@tauri-apps/plugin-dialog');
+                                    const selected = await open({ directory: true, multiple: false });
+                                    if (selected) updateWorkspaceRoot(index, { path: selected });
+                                  } catch (e) { console.error('Failed to open folder picker:', e); }
+                                }} className="p-2 rounded-lg bg-surface-800 border border-surface-700 text-surface-400 hover:text-surface-100">
+                                  <FolderOpen size={14} />
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button type="button" onClick={() => updateWorkspaceRoot(index, { is_primary: true })} className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] ${root.is_primary ? 'bg-claude/15 text-claude' : 'bg-surface-800 text-surface-500'}`}>
+                                <Star size={11} fill={root.is_primary ? 'currentColor' : 'none'} /> {root.is_primary ? 'Primary' : 'Make primary'}
+                              </button>
+                              {!root.is_primary && (
+                                <button type="button" onClick={() => updateWorkspaceRoot(index, { access_mode: root.access_mode === 'write' ? 'read' : 'write' })} className="px-2 py-1 rounded bg-surface-800 text-[11px] text-surface-400">
+                                  {root.access_mode === 'write' ? 'Writable' : 'Read only'}
+                                </button>
+                              )}
+                              {!root.is_primary && (
+                                <button type="button" onClick={() => setWorkspaceRoots((roots) => roots.filter((_, rootIndex) => rootIndex !== index))} className="ml-auto p-1 text-surface-600 hover:text-red-400">
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                        <button type="button" onClick={() => setWorkspaceRoots((roots) => [...roots, { id: null, path: '', label: '', is_primary: false, access_mode: 'read' }])} className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-dashed border-surface-700 text-xs text-surface-400 hover:text-surface-200 hover:border-surface-600">
+                          <Plus size={13} /> Add repository
+                        </button>
                       </div>
                     </Field>
                   </Section>
@@ -690,7 +760,7 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
                             className="input-field"
                           >
                             <option value="">{t('projectModal.defaultSonnet')}</option>
-                            {availableModels.map((m) => (
+                            {preferredModels.map((m) => (
                               <option key={m.value} value={m.value}>
                                 {m.label}
                                 {m.source === 'custom' ? ' (custom)' : ''}
@@ -733,11 +803,16 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
                         <Field label={t('projectModal.resolveModel')} hint={t('projectModal.resolveModelDesc')}>
                           <select
                             value={resolveModel || ''}
-                            onChange={(e) => setResolveModel(e.target.value)}
+                            onChange={(e) => {
+                              const nextModel = e.target.value;
+                              setResolveModel(nextModel);
+                              if (nextModel)
+                                setResolveEffort(normalizeEffortForModel(nextModel, resolveEffort || 'high'));
+                            }}
                             className="input-field"
                           >
                             <option value="">{t('projectModal.defaultOpus')}</option>
-                            {availableModels.map((m) => (
+                            {preferredModels.map((m) => (
                               <option key={m.value} value={m.value}>
                                 {m.label}
                                 {m.source === 'custom' ? ' (custom)' : ''}
@@ -752,7 +827,7 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
                             className="input-field"
                           >
                             <option value="">{t('projectModal.defaultHigh')}</option>
-                            {EFFORT_OPTIONS.map((e) => (
+                            {getEffortOptionsForModel(resolveModel || 'opus').map((e) => (
                               <option key={e.value} value={e.value}>
                                 {t(`effort.${e.value}`)}
                               </option>
@@ -914,6 +989,29 @@ export default function ProjectModal({ project, onSubmit, onClose }) {
                           <p className="text-xs text-surface-600">{t('projectModal.ghCliHelpText')}</p>
                         </div>
                       </>
+                    )}
+                  </Section>
+                </div>
+              )}
+
+              {tab === 'memory' && (
+                <div className="space-y-4">
+                  <Section title="Shared project memory" icon={History} desc="Automatic handoffs available to every planning session, chat, Claude task, and Codex task in this project.">
+                    {memoryEntries.length === 0 ? (
+                      <p className="text-sm text-surface-500">No handoffs yet. A compact entry will be recorded when an agent completes a task.</p>
+                    ) : (
+                      <div className="space-y-2 max-h-[52vh] overflow-y-auto">
+                        {memoryEntries.map((entry) => (
+                          <div key={entry.id} className="rounded-lg bg-surface-800/60 border border-surface-800 p-3">
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="text-sm font-medium text-surface-200">{entry.title}</div>
+                              <div className="text-[10px] uppercase tracking-wide text-surface-600">{entry.kind}</div>
+                            </div>
+                            <div className="mt-1 text-xs text-surface-400 whitespace-pre-wrap line-clamp-6">{entry.summary}</div>
+                            <div className="mt-1.5 text-[10px] text-surface-600">{entry.updated_at || entry.created_at}</div>
+                          </div>
+                        ))}
+                      </div>
                     )}
                   </Section>
                 </div>

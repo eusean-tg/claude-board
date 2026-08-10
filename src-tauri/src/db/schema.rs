@@ -46,11 +46,56 @@ pub fn create_tables(conn: &Connection) {
             started_at DATETIME, completed_at DATETIME,
             work_duration_ms INTEGER DEFAULT 0, last_resumed_at DATETIME,
             commits TEXT DEFAULT '[]', pr_url TEXT, diff_stat TEXT,
-            role_id INTEGER, task_key TEXT DEFAULT '',
+            role_id INTEGER, task_key TEXT DEFAULT '', primary_root_id INTEGER,
             created_at DATETIME DEFAULT (datetime('now','localtime')),
             updated_at DATETIME DEFAULT (datetime('now','localtime')),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS project_roots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            label TEXT DEFAULT '',
+            is_primary INTEGER DEFAULT 0,
+            access_mode TEXT DEFAULT 'write' CHECK(access_mode IN ('read','write')),
+            sort_order INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            UNIQUE(project_id, path)
+        );
+
+        CREATE TABLE IF NOT EXISTS task_roots (
+            task_id INTEGER NOT NULL,
+            root_id INTEGER NOT NULL,
+            role TEXT NOT NULL DEFAULT 'reference' CHECK(role IN ('primary','reference')),
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY (task_id, root_id),
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+            FOREIGN KEY (root_id) REFERENCES project_roots(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS project_memory_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            root_id INTEGER,
+            task_id INTEGER,
+            kind TEXT NOT NULL DEFAULT 'completion',
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            details TEXT DEFAULT '{}',
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (root_id) REFERENCES project_roots(id) ON DELETE SET NULL,
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_project_roots_project ON project_roots(project_id, sort_order);
+        CREATE INDEX IF NOT EXISTS idx_project_memory_project ON project_memory_entries(project_id, created_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_project_memory_task_completion
+            ON project_memory_entries(task_id, kind) WHERE task_id IS NOT NULL AND kind='completion';
 
         CREATE TABLE IF NOT EXISTS task_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, message TEXT NOT NULL,
@@ -803,6 +848,11 @@ pub fn run_migrations(conn: &Connection) {
             "task_groups",
             "resolve_task_id",
             "ALTER TABLE task_groups ADD COLUMN resolve_task_id INTEGER",
+        ),
+        (
+            "tasks",
+            "primary_root_id",
+            "ALTER TABLE tasks ADD COLUMN primary_root_id INTEGER",
         ),
     ];
 

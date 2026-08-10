@@ -59,6 +59,8 @@ pub fn create_task(
     role_id: Option<i64>,
     parentTaskId: Option<i64>,
     tags: Option<String>,
+    primary_root_id: Option<i64>,
+    reference_root_ids: Option<Vec<i64>>,
 ) -> Result<tq::Task, String> {
     let db = db::get_db();
     if pq::get_by_id(&db, project_id).is_none() {
@@ -81,6 +83,12 @@ pub fn create_task(
         role_id,
         tags.as_deref(),
     );
+    db::workspaces::set_task_roots(
+        &db,
+        id,
+        primary_root_id,
+        reference_root_ids.as_deref().unwrap_or(&[]),
+    )?;
 
     // Link as sub-task if parent_task_id provided
     if let Some(parent_id) = parentTaskId {
@@ -126,6 +134,8 @@ pub fn update_task(
     thinking_effort: Option<String>,
     role_id: Option<i64>,
     tags: Option<String>,
+    primary_root_id: Option<i64>,
+    reference_root_ids: Option<Vec<i64>>,
 ) -> Result<tq::Task, String> {
     let db = db::get_db();
     let task = tq::get_by_id(&db, id).ok_or("Task not found")?;
@@ -156,6 +166,14 @@ pub fn update_task(
         },
         tags.as_deref().or(task.tags.as_deref()),
     );
+    if primary_root_id.is_some() || reference_root_ids.is_some() {
+        db::workspaces::set_task_roots(
+            &db,
+            id,
+            primary_root_id.or(task.primary_root_id),
+            reference_root_ids.as_deref().unwrap_or(&db::workspaces::task_reference_ids(&db, id)),
+        )?;
+    }
     let mut updated = tq::get_for_ui(&db, id).ok_or("Failed to retrieve updated task")?;
     updated.is_running = runner::is_running(id);
     app.emit("task:updated", &updated).ok();
@@ -696,6 +714,7 @@ pub(crate) fn change_status_inner(
             None,
         );
         execute_done_side_effects(&db, app, id, &task);
+        db::workspaces::record_task_handoff(&db, id);
     }
 
     if to == TaskStatus::Backlog {
@@ -707,10 +726,11 @@ pub(crate) fn change_status_inner(
 
     if to == TaskStatus::InProgress && from != TaskStatus::InProgress {
         let project = pq::get_by_id(&db, task.project_id).ok_or("Project not found")?;
+        let task_working_dir = db::workspaces::task_working_dir(&db, &updated, &project);
         if !runner::start(
             &updated,
             app.clone(),
-            &project.working_dir,
+            &task_working_dir,
             &project,
             mcp_port,
         ) {
@@ -763,16 +783,17 @@ pub(crate) fn change_status_inner(
 fn execute_done_side_effects(db: &crate::db::DbPool, app: &AppHandle, id: i64, task: &tq::Task) {
     if let Some(project) = pq::get_by_id(db, task.project_id) {
         let fresh_task = tq::get_by_id(db, id).unwrap_or(task.clone());
+        let project_root = db::workspaces::task_working_dir(db, &fresh_task, &project);
         // Use worktree dir for PR creation (where commits live), fall back to project dir
-        let pr_dir = runner::get_task_worktree(id).unwrap_or_else(|| project.working_dir.clone());
+        let pr_dir = runner::get_task_worktree(id).unwrap_or_else(|| project_root.clone());
         runner::auto_create_pr_public(&fresh_task, &pr_dir, &project, db, app);
         let after_pr = tq::get_by_id(db, id).unwrap_or(fresh_task.clone());
         // Cleanup uses project root (manages worktrees and branches)
-        let cleanup = runner::cleanup_task_branch(&after_pr, &project.working_dir, &project, db);
+        let cleanup = runner::cleanup_task_branch(&after_pr, &project_root, &project, db);
         runner::report_task_branch_outcome(cleanup, id, db, app);
         // Approving the group's target task is what lands its trunk on the base.
         if let Some(landed) =
-            runner::finish_group_if_complete(db, id, &project.working_dir, &project)
+            runner::finish_group_if_complete(db, id, &project_root, &project)
         {
             runner::report_branch_cleanup(landed, id, db, app);
         }
@@ -857,10 +878,11 @@ pub fn restart_task(app: AppHandle, id: i64, mcp_port: u16) -> Result<tq::Task, 
     tq::update_status(&db, id, "in_progress");
     let updated = tq::get_by_id(&db, id).ok_or("Task not found after restart")?;
     let project = pq::get_by_id(&db, task.project_id).ok_or("Project not found")?;
+    let task_working_dir = db::workspaces::task_working_dir(&db, &updated, &project);
     runner::start(
         &updated,
         app.clone(),
-        &project.working_dir,
+        &task_working_dir,
         &project,
         mcp_port,
     );
@@ -906,10 +928,11 @@ pub fn request_changes(
     tq::update_status(&db, id, "in_progress");
     let updated = tq::get_by_id(&db, id).ok_or("Task not found")?;
     let project = pq::get_by_id(&db, task.project_id).ok_or("Project not found")?;
+    let task_working_dir = db::workspaces::task_working_dir(&db, &updated, &project);
     runner::start(
         &updated,
         app.clone(),
-        &project.working_dir,
+        &task_working_dir,
         &project,
         mcp_port,
     );
@@ -1254,12 +1277,12 @@ pub fn get_task_diff(taskId: i64) -> Result<serde_json::Value, String> {
     let db = db::get_db();
     let task = tq::get_by_id(&db, taskId).ok_or("Task not found")?;
     let project = pq::get_by_id(&db, task.project_id).ok_or("Project not found")?;
-    let working_dir = &project.working_dir;
+    let working_dir = db::workspaces::task_working_dir(&db, &task, &project);
 
     let exec = |args: &[&str]| -> Option<String> {
         let mut cmd = crate::child_env::command("git");
         cmd.args(args)
-            .current_dir(working_dir)
+            .current_dir(&working_dir)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         #[cfg(target_os = "windows")]

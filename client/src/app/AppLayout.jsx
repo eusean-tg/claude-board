@@ -174,6 +174,7 @@ export default function AppLayout({
         <ErrorBoundary>
           <TaskModal
             task={editingTask}
+            projectId={currentProject.id}
             onSubmit={editingTask ? (data) => taskActions.onUpdate(editingTask, data) : taskActions.onCreate}
             onClose={() => closeModal('task')}
             templates={templates || []}

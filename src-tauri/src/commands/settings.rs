@@ -75,11 +75,23 @@ pub fn update_app_settings(
     if let Some(v) = data.get("notify_queue_started").and_then(|v| v.as_bool()) {
         current.notify_queue_started = v;
     }
+    if let Some(v) = data.get("notify_blocker_raised").and_then(|v| v.as_bool()) {
+        current.notify_blocker_raised = v;
+    }
     if let Some(v) = data.get("sound_enabled").and_then(|v| v.as_bool()) {
         current.sound_enabled = v;
     }
     if let Some(v) = data.get("auto_open_terminal").and_then(|v| v.as_bool()) {
         current.auto_open_terminal = v;
+    }
+    if let Some(v) = data.get("model_favorites") {
+        current.model_favorites = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+    }
+    if let Some(v) = data.get("model_order") {
+        current.model_order = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+    }
+    if let Some(v) = data.get("quick_presets") {
+        current.quick_presets = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
     }
 
     settings::update(&db, &current);

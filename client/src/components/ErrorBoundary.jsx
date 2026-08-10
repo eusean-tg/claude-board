@@ -1,5 +1,6 @@
 import { Component } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { isModuleLoadError } from '../lib/lazyWithRetry';
 
 export default class ErrorBoundary extends Component {
   constructor(props) {
@@ -17,6 +18,7 @@ export default class ErrorBoundary extends Component {
 
   render() {
     if (this.state.hasError) {
+      const moduleLoadFailed = isModuleLoadError(this.state.error);
       return (
         <div className="flex flex-col items-center justify-center h-full p-8 text-center">
           <div className="w-12 h-12 rounded-xl bg-red-500/10 flex items-center justify-center mb-4">
@@ -27,11 +29,14 @@ export default class ErrorBoundary extends Component {
             {this.state.error?.message || 'An unexpected error occurred in this component.'}
           </p>
           <button
-            onClick={() => this.setState({ hasError: false, error: null })}
+            onClick={() => {
+              if (moduleLoadFailed) window.location.reload();
+              else this.setState({ hasError: false, error: null });
+            }}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-surface-800 border border-surface-700 text-surface-300 hover:text-surface-100 hover:bg-surface-700 transition-colors"
           >
             <RefreshCw size={12} />
-            Try Again
+            {moduleLoadFailed ? 'Reload app' : 'Try Again'}
           </button>
         </div>
       );

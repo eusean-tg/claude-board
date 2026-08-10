@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, useEffect, useCallback, lazy, Suspense } from 'react';
+import { useState, useMemo, useRef, useEffect, useCallback, Suspense } from 'react';
 import {
   LayoutGrid,
   List,
@@ -17,9 +17,10 @@ import {
 } from 'lucide-react';
 import Column from './Column';
 import ListView from './ListView';
-const PipelineView = lazy(() => import('./PipelineView'));
-const OrchestrationView = lazy(() => import('./OrchestrationView'));
-const AnalyticsView = lazy(() => import('./AnalyticsView'));
+import { lazyWithRetry } from '../../lib/lazyWithRetry';
+const PipelineView = lazyWithRetry(() => import('./PipelineView'), 'pipeline');
+const OrchestrationView = lazyWithRetry(() => import('./OrchestrationView'), 'orchestration');
+const AnalyticsView = lazyWithRetry(() => import('./AnalyticsView'), 'analytics');
 import {
   COLUMNS,
   TASK_STATUSES,
@@ -33,9 +34,9 @@ import { notifyError } from '../../lib/api';
 import { IS_TAURI } from '../../lib/tauriEvents';
 import GitHubIssuesPanel from './GitHubIssuesPanel';
 import ErrorBoundary from '../../components/ErrorBoundary';
-const RoadmapView = lazy(() => import('../roadmap/RoadmapView'));
-const ArtifactsView = lazy(() => import('../artifacts/ArtifactsView'));
-const ProjectTerminal = lazy(() => import('../terminal/ProjectTerminal'));
+const RoadmapView = lazyWithRetry(() => import('../roadmap/RoadmapView'), 'roadmap');
+const ArtifactsView = lazyWithRetry(() => import('../artifacts/ArtifactsView'), 'artifacts');
+const ProjectTerminal = lazyWithRetry(() => import('../terminal/ProjectTerminal'), 'terminal');
 import { useTranslation } from '../../i18n/I18nProvider';
 import { parseTags } from './TagBadge';
 import { api } from '../../lib/api';
@@ -126,7 +127,11 @@ export default function Board({
       const m = t.model_used || t.model || 'sonnet';
       counts[m] = (counts[m] || 0) + 1;
     });
-    return { activeModels: MODELS.filter((m) => counts[m]), modelCounts: counts };
+    const catalogOrder = Object.fromEntries(MODELS.map((model, index) => [model, index]));
+    const active = Object.keys(counts).sort(
+      (a, b) => (catalogOrder[a] ?? Number.MAX_SAFE_INTEGER) - (catalogOrder[b] ?? Number.MAX_SAFE_INTEGER),
+    );
+    return { activeModels: active, modelCounts: counts };
   }, [tasks]);
 
   // Collect all tags across tasks

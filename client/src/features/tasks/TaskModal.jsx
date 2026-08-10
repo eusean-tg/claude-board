@@ -2,7 +2,12 @@ import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { X, Sparkles, ChevronDown, ChevronRight, Settings2, Mic, MicOff } from 'lucide-react';
 import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { useTranslation } from '../../i18n/I18nProvider';
-import { TASK_TYPE_OPTIONS, PRIORITY_OPTIONS, EFFORT_OPTIONS } from '../../lib/constants';
+import {
+  TASK_TYPE_OPTIONS,
+  PRIORITY_OPTIONS,
+  getEffortOptionsForModel,
+  normalizeEffortForModel,
+} from '../../lib/constants';
 import { useModels } from '../../lib/useModels';
 import { api } from '../../lib/api';
 import { IS_TAURI } from '../../lib/tauriEvents';
@@ -12,9 +17,8 @@ import TokenEstimate from './TokenEstimate';
 
 const TASK_TYPES = TASK_TYPE_OPTIONS;
 const PRIORITIES = PRIORITY_OPTIONS;
-const EFFORTS = EFFORT_OPTIONS;
 
-export default function TaskModal({ task, onSubmit, onClose, templates = [], roles = [], allTasks = [] }) {
+export default function TaskModal({ task, projectId, onSubmit, onClose, templates = [], roles = [], allTasks = [] }) {
   const { t } = useTranslation();
   const { models: MODELS } = useModels();
   const [title, setTitle] = useState(task?.title || '');
@@ -24,6 +28,9 @@ export default function TaskModal({ task, onSubmit, onClose, templates = [], rol
   const [acceptanceCriteria, setAcceptanceCriteria] = useState(task?.acceptance_criteria || '');
   const [model, setModel] = useState(task?.model || 'sonnet');
   const [thinkingEffort, setThinkingEffort] = useState(task?.thinking_effort || 'medium');
+  const [workspaceRoots, setWorkspaceRoots] = useState([]);
+  const [primaryRootId, setPrimaryRootId] = useState(task?.primary_root_id || null);
+  const [referenceRootIds, setReferenceRootIds] = useState([]);
   const [loading, setLoading] = useState(false);
   const [roleId, setRoleId] = useState(task?.role_id || null);
   const [attachedFiles, setAttachedFiles] = useState([]);
@@ -45,6 +52,19 @@ export default function TaskModal({ task, onSubmit, onClose, templates = [], rol
   const typeMenuRef = useRef(null);
 
   const isCreating = !task;
+
+  useEffect(() => {
+    if (!projectId) return;
+    api.getWorkspaceRoots(projectId).then((roots) => {
+      setWorkspaceRoots(roots || []);
+      setPrimaryRootId((current) => current || roots?.find((root) => root.is_primary)?.id || roots?.[0]?.id || null);
+    }).catch(() => setWorkspaceRoots([]));
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!task?.id) return;
+    api.getTaskReferenceRoots(task.id).then(setReferenceRootIds).catch(() => setReferenceRootIds([]));
+  }, [task?.id]);
 
   // Load dependencies when editing existing task
   useEffect(() => {
@@ -71,7 +91,7 @@ export default function TaskModal({ task, onSubmit, onClose, templates = [], rol
     const parts = [];
     const m = MODELS.find((x) => x.value === model);
     if (m) parts.push(m.label);
-    const e = EFFORTS.find((x) => x.value === thinkingEffort);
+    const e = getEffortOptionsForModel(model).find((x) => x.value === thinkingEffort);
     if (e) parts.push(e.label);
     const r = roles.find((x) => x.id === roleId);
     if (r) parts.push(r.name);
@@ -104,8 +124,9 @@ export default function TaskModal({ task, onSubmit, onClose, templates = [], rol
   const handleSelectTemplate = (tpl) => {
     setSelectedTemplate(tpl);
     setTaskType(tpl.task_type || 'feature');
-    setModel(tpl.model || 'sonnet');
-    setThinkingEffort(tpl.thinking_effort || 'medium');
+    const templateModel = tpl.model || 'sonnet';
+    setModel(templateModel);
+    setThinkingEffort(normalizeEffortForModel(templateModel, tpl.thinking_effort || 'medium'));
     const vars = {};
     try {
       for (const v of JSON.parse(tpl.variables || '[]')) {
@@ -133,6 +154,8 @@ export default function TaskModal({ task, onSubmit, onClose, templates = [], rol
         acceptanceCriteria: acceptanceCriteria.trim(),
         model,
         thinkingEffort,
+        primaryRootId,
+        referenceRootIds,
         roleId: roleId || null,
         tags: tags.length > 0 ? JSON.stringify(tags) : '[]',
         _files: attachedFiles.length > 0 ? attachedFiles : undefined,
@@ -181,6 +204,45 @@ export default function TaskModal({ task, onSubmit, onClose, templates = [], rol
                 onVarChange={(name, value) => setTemplateVars((prev) => ({ ...prev, [name]: value }))}
                 generatedDescription={generatedDescription}
               />
+            )}
+
+            {workspaceRoots.length > 0 && (
+              <div className="rounded-lg border border-surface-800 bg-surface-900/50 p-3 space-y-2">
+                <div>
+                  <label className="block text-xs font-medium text-surface-300 mb-1">Target repository</label>
+                  <select
+                    value={primaryRootId || ''}
+                    onChange={(e) => {
+                      const id = Number(e.target.value);
+                      setPrimaryRootId(id);
+                      setReferenceRootIds((ids) => ids.filter((rootId) => rootId !== id));
+                    }}
+                    className="input-field font-mono"
+                  >
+                    {workspaceRoots.filter((root) => root.access_mode === 'write').map((root) => (
+                      <option key={root.id} value={root.id}>{root.label || root.path.split('/').pop()} — {root.path}</option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-surface-600 mt-1">Branches, worktrees, commits, and tests run in this repository.</p>
+                </div>
+                {workspaceRoots.length > 1 && (
+                  <div>
+                    <div className="text-xs font-medium text-surface-400 mb-1">Reference repositories</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {workspaceRoots.filter((root) => root.id !== primaryRootId).map((root) => (
+                        <label key={root.id} className="flex items-center gap-1.5 rounded-md bg-surface-800 px-2 py-1 text-[11px] text-surface-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={referenceRootIds.includes(root.id)}
+                            onChange={(e) => setReferenceRootIds((ids) => e.target.checked ? [...ids, root.id] : ids.filter((id) => id !== root.id))}
+                          />
+                          {root.label || root.path.split('/').pop()}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
 
             {/* Type + Title row */}
@@ -364,6 +426,10 @@ export default function TaskModal({ task, onSubmit, onClose, templates = [], rol
                 onModelChange={setModel}
                 thinkingEffort={thinkingEffort}
                 onEffortChange={setThinkingEffort}
+                onPresetApply={(preset) => {
+                  setModel(preset.model);
+                  setThinkingEffort(normalizeEffortForModel(preset.model, preset.effort));
+                }}
                 roleId={roleId}
                 onRoleChange={setRoleId}
                 roles={roles}

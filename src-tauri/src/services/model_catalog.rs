@@ -1,8 +1,9 @@
 //! Derives the model catalog from the models.dev API payload.
 //!
-//! Upstream describes API models only, so two kinds of row are synthesized here:
-//! the Claude Code CLI aliases (`opus`, `sonnet`, …) and the `[1m]` context
-//! variants. Both are CLI syntax that no upstream feed carries.
+//! Upstream describes Anthropic API models only, so two kinds of row are
+//! synthesized here: the Claude Code CLI aliases (`opus`, `sonnet`, …) and the
+//! `[1m]` context variants. Codex CLI defaults are added by `commands::models`
+//! because they come from a different provider and use the user's Codex auth.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +15,7 @@ pub struct ModelEntry {
     pub value: String, // canonical id passed to `claude --model`
     pub label: String,
     pub color: Option<String>, // tailwind class fragment
-    pub source: String,        // "upstream" or "custom"
+    pub source: String,        // "upstream", "builtin", or "custom"
     pub input_cost_per_mtok: Option<f64>,
     pub output_cost_per_mtok: Option<f64>,
     pub custom_id: Option<i64>, // present for source="custom"
@@ -139,7 +140,10 @@ fn alias_rows(models: &[Usable]) -> Vec<ModelEntry> {
         }
         out.push(ModelEntry {
             value: short.to_string(),
-            label: format!("{} (latest)", pretty),
+            // The short name is a Claude CLI alias, not an evergreen API model
+            // id. Calling it "latest" made it impossible to tell whether `opus`
+            // meant the newly released Opus 5 or a pinned older model.
+            label: format!("{} (Claude CLI alias)", pretty),
             color: Some(family_color(&m.family).to_string()),
             source: "upstream".into(),
             input_cost_per_mtok: Some(m.input),
@@ -302,7 +306,7 @@ mod tests {
     fn derives_one_alias_per_family_pointing_at_the_newest_release() {
         let rows = derive_models(FIXTURE);
         let opus = find(&rows, "opus").expect("opus alias missing");
-        assert_eq!(opus.label, "Opus (latest)");
+        assert_eq!(opus.label, "Opus (Claude CLI alias)");
         // claude-opus-5 (2026-07-24) is newer than claude-opus-4-8 (2026-05-28).
         let newest = find(&rows, "claude-opus-5").unwrap();
         assert_eq!(opus.input_cost_per_mtok, newest.input_cost_per_mtok);

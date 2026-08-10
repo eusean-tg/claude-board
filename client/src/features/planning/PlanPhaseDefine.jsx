@@ -1,8 +1,12 @@
-import { Sparkles, Cpu, AlertCircle, Zap, ChevronDown, ChevronRight, Brain } from 'lucide-react';
+import { Sparkles, Cpu, AlertCircle, Zap, ChevronDown, ChevronRight, Brain, Star, Plus, Pencil } from 'lucide-react';
 import { GRANULARITIES } from './planningConstants';
-import { EFFORT_OPTIONS } from '../../lib/constants';
+import { getEffortOptionsForModel, normalizeEffortForModel } from '../../lib/constants';
 import { useModels } from '../../lib/useModels';
+import { useModelPreferences } from '../../lib/useModelPreferences';
+import QuickPresetButtons from '../../components/QuickPresetButtons';
+import PresetEditorModal from '../../components/PresetEditorModal';
 import MDEditor from '@uiw/react-md-editor';
+import { useState } from 'react';
 
 function MdPreview({ content }) {
   if (!content) return null;
@@ -15,8 +19,6 @@ function MdPreview({ content }) {
     </div>
   );
 }
-
-const EFFORTS = EFFORT_OPTIONS;
 
 export function PlanPhaseDefine({
   topic,
@@ -38,6 +40,42 @@ export function PlanPhaseDefine({
   t,
 }) {
   const { models: MODELS } = useModels();
+  const { favorites, presets, orderedModels, toggleFavorite, savePresets } = useModelPreferences(MODELS);
+  const [presetEditor, setPresetEditor] = useState(null);
+  const displayModels = [
+    ...orderedModels.filter((item) => favorites.includes(item.value)),
+    ...orderedModels.filter((item) => !favorites.includes(item.value)),
+  ];
+  const efforts = getEffortOptionsForModel(model);
+  const selectModel = (nextModel) => {
+    setModel(nextModel);
+    setEffort(normalizeEffortForModel(nextModel, effort));
+  };
+  const renderModel = (item, section = 'all') => (
+    <div key={`${section}-${item.value}`} className="flex gap-1">
+      <button
+        type="button"
+        onClick={() => selectModel(item.value)}
+        className={`flex-1 px-2.5 py-2 rounded-lg text-[11px] font-semibold text-left transition-all duration-200 border ${
+          model === item.value
+            ? `${item.color} ring-1 ring-current/30 border-current/20`
+            : 'bg-transparent text-surface-500 hover:text-surface-300 border-transparent hover:bg-surface-800/60'
+        }`}
+      >
+        {item.label}
+      </button>
+      <button
+        type="button"
+        onClick={() => toggleFavorite(item.value).catch(console.error)}
+        title={favorites.includes(item.value) ? 'Remove favorite' : 'Add favorite'}
+        className={`px-1.5 rounded-lg ${
+          favorites.includes(item.value) ? 'text-amber-400' : 'text-surface-600 hover:text-surface-300'
+        }`}
+      >
+        <Star size={11} fill={favorites.includes(item.value) ? 'currentColor' : 'none'} />
+      </button>
+    </div>
+  );
   return (
     <div className="space-y-4">
       {/* Error Alert */}
@@ -109,6 +147,39 @@ export function PlanPhaseDefine({
         )}
       </div>
 
+      {/* Presets follow Additional Context so the planning flow reads top-to-bottom. */}
+      <div className="bg-surface-800/40 border border-surface-700/30 rounded-xl p-3">
+        <QuickPresetButtons
+          presets={presets}
+          model={model}
+          effort={effort}
+          granularity={granularity}
+          onApply={(preset) => {
+            setModel(preset.model);
+            setEffort(normalizeEffortForModel(preset.model, preset.effort));
+            setGranularity(preset.granularity);
+          }}
+        />
+        <div className={`flex gap-2 ${presets.length ? 'mt-2.5 pt-2.5 border-t border-surface-700/30' : ''}`}>
+          <button
+            type="button"
+            onClick={() => setPresetEditor({ mode: 'new' })}
+            className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-claude/15 hover:bg-claude/25 text-claude"
+          >
+            <Plus size={11} /> Add preset
+          </button>
+          {presets.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setPresetEditor({ mode: 'manage' })}
+              className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-surface-700/40 hover:bg-surface-700 text-surface-300"
+            >
+              <Pencil size={10} /> Edit presets
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* Configuration Cards — 3 columns */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {/* Granularity Card */}
@@ -137,21 +208,7 @@ export function PlanPhaseDefine({
           <label className="flex items-center gap-1 text-[11px] font-medium text-surface-400 mb-2">
             <Cpu size={11} /> {t('planning.model')}
           </label>
-          <div className="space-y-1">
-            {MODELS.map((m) => (
-              <button
-                key={m.value}
-                onClick={() => setModel(m.value)}
-                className={`w-full px-2.5 py-2 rounded-lg text-[11px] font-semibold text-left transition-all duration-200 border ${
-                  model === m.value
-                    ? `${m.color} ring-1 ring-current/30 border-current/20`
-                    : 'bg-transparent text-surface-500 hover:text-surface-300 border-transparent hover:bg-surface-800/60'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
+          <div className="space-y-1">{displayModels.map((item) => renderModel(item))}</div>
         </div>
 
         {/* Effort Card */}
@@ -160,7 +217,7 @@ export function PlanPhaseDefine({
             <Zap size={11} /> {t('planning.effort')}
           </label>
           <div className="space-y-1">
-            {EFFORTS.map((e) => (
+            {efforts.map((e) => (
               <button
                 key={e.value}
                 onClick={() => setEffort(e.value)}
@@ -176,6 +233,16 @@ export function PlanPhaseDefine({
           </div>
         </div>
       </div>
+      {presetEditor && (
+        <PresetEditorModal
+          models={orderedModels}
+          presets={presets}
+          savePresets={savePresets}
+          initialPreset={presetEditor.mode === 'new' ? { model, effort, granularity } : null}
+          manage={presetEditor.mode === 'manage'}
+          onClose={() => setPresetEditor(null)}
+        />
+      )}
     </div>
   );
 }

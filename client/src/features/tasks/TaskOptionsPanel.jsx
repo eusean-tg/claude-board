@@ -1,12 +1,12 @@
 import { useRef } from 'react';
-import { Cpu, Zap, Shield, Paperclip, Image, FileText, Trash2 } from 'lucide-react';
+import { Cpu, Zap, Shield, Paperclip, Image, FileText, Trash2, Star } from 'lucide-react';
 import { useTranslation } from '../../i18n/I18nProvider';
-import { EFFORT_OPTIONS } from '../../lib/constants';
-import { useModels } from '../../lib/useModels';
+import { getEffortOptionsForModel, normalizeEffortForModel } from '../../lib/constants';
+import { getModelColor, getModelProvider, useModels } from '../../lib/useModels';
+import { useModelPreferences } from '../../lib/useModelPreferences';
+import QuickPresetButtons from '../../components/QuickPresetButtons';
 import DependencySelector from './DependencySelector';
 import TagInput from './TagInput';
-
-const EFFORTS = EFFORT_OPTIONS;
 
 export default function TaskOptionsPanel({
   model,
@@ -28,13 +28,65 @@ export default function TaskOptionsPanel({
   tags,
   onTagsChange,
   tagSuggestions,
+  onPresetApply,
 }) {
   const { t } = useTranslation();
   const fileInputRef = useRef(null);
   const { models: MODELS } = useModels();
+  const { favorites, presets, orderedModels, toggleFavorite } = useModelPreferences(MODELS);
+  const displayModels = [
+    ...orderedModels.filter((item) => favorites.includes(item.value)),
+    ...orderedModels.filter((item) => !favorites.includes(item.value)),
+  ];
+  const efforts = getEffortOptionsForModel(model);
+
+  const selectModel = (nextModel) => {
+    onModelChange(nextModel);
+    onEffortChange(normalizeEffortForModel(nextModel, thinkingEffort));
+  };
+
+  const renderModel = (item, section = 'all') => (
+    <div key={`${section}-${item.value}`} className="flex gap-0.5">
+      <button
+        type="button"
+        onClick={() => selectModel(item.value)}
+        className={`flex-1 px-2 py-1 rounded text-[11px] font-medium transition-all text-left ${
+          model === item.value
+            ? `${getModelColor(item.value, MODELS)} ring-1 ring-current`
+            : 'bg-surface-800 text-surface-500 hover:text-surface-300'
+        }`}
+      >
+        <span>{item.label}</span>
+        <span className="ml-1 text-[8px] uppercase opacity-50">{getModelProvider(item.value)}</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => toggleFavorite(item.value).catch(console.error)}
+        title={favorites.includes(item.value) ? 'Remove favorite' : 'Add favorite'}
+        className={`px-1.5 rounded bg-surface-800 hover:bg-surface-700 ${
+          favorites.includes(item.value) ? 'text-amber-400' : 'text-surface-600 hover:text-surface-300'
+        }`}
+      >
+        <Star size={10} fill={favorites.includes(item.value) ? 'currentColor' : 'none'} />
+      </button>
+    </div>
+  );
 
   return (
     <div className="space-y-3 bg-surface-800/20 rounded-lg p-3 border border-surface-700/30">
+      <QuickPresetButtons
+        presets={presets}
+        model={model}
+        effort={thinkingEffort}
+        onApply={
+          onPresetApply ||
+          ((preset) => {
+            onModelChange(preset.model);
+            onEffortChange(preset.effort);
+          })
+        }
+      />
+
       {/* Acceptance Criteria */}
       <div>
         <label className="block text-xs font-medium text-surface-400 mb-1">
@@ -57,22 +109,7 @@ export default function TaskOptionsPanel({
             <Cpu size={10} />
             Model
           </label>
-          <div className="flex flex-col gap-0.5">
-            {MODELS.map((m) => (
-              <button
-                key={m.value}
-                type="button"
-                onClick={() => onModelChange(m.value)}
-                className={`px-2 py-1 rounded text-[11px] font-medium transition-all text-center ${
-                  model === m.value
-                    ? `${m.color} ring-1 ring-current`
-                    : 'bg-surface-800 text-surface-500 hover:text-surface-300'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
+          <div className="flex flex-col gap-0.5">{displayModels.map((item) => renderModel(item))}</div>
         </div>
         <div>
           <label className="flex items-center gap-1 text-[11px] font-medium text-surface-500 mb-1">
@@ -80,7 +117,7 @@ export default function TaskOptionsPanel({
             Effort
           </label>
           <div className="flex flex-col gap-0.5">
-            {EFFORTS.map((e) => (
+            {efforts.map((e) => (
               <button
                 key={e.value}
                 type="button"

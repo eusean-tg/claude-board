@@ -47,6 +47,45 @@ const AGENT_NAMES: &[&str] = &[
     "Jade", "Iris", "Sol", "Astra", "Cosmo", "Flare", "Rune", "Vega", "Luna",
 ];
 
+/// The CLI responsible for a model. Keeping this inference at the execution
+/// boundary preserves the existing task schema: old Claude tasks remain valid,
+/// while a Codex model id immediately opts a task into Codex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentProvider {
+    Claude,
+    Codex,
+}
+
+impl AgentProvider {
+    fn for_model(model: &str) -> Self {
+        let id = model.trim().to_ascii_lowercase();
+        if id.starts_with("gpt-")
+            || id.starts_with("o1")
+            || id.starts_with("o3")
+            || id.starts_with("o4")
+            || id.starts_with("codex")
+        {
+            Self::Codex
+        } else {
+            Self::Claude
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+
+    fn command(self) -> std::process::Command {
+        match self {
+            Self::Claude => crate::child_env::claude_command(),
+            Self::Codex => crate::child_env::codex_command(),
+        }
+    }
+}
+
 fn assign_agent_name(task_id: i64, db: &crate::db::DbPool) -> String {
     let idx = (task_id as usize + rand::random::<usize>()) % AGENT_NAMES.len();
     let name = AGENT_NAMES[idx].to_string();
@@ -2160,6 +2199,104 @@ fn build_claude_args(
     args
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_codex_args(
+    prompt: &str,
+    model: &str,
+    effort: &str,
+    _permission_mode: &str,
+    _allowed_tools: &str,
+    mcp_server_port: u16,
+    resume_session: Option<&str>,
+) -> Vec<String> {
+    let codex_effort = match effort {
+        "max" => "xhigh",
+        "minimal" | "low" | "medium" | "high" | "xhigh" => effort,
+        _ => "medium",
+    };
+    let mut args = vec![
+        "exec".to_string(),
+        "--json".to_string(),
+        "--model".to_string(),
+        model.to_string(),
+        "--skip-git-repo-check".to_string(),
+        // Board jobs have no interactive stdin. Workspace-write keeps the
+        // agent useful without granting access outside the selected project.
+        "-c".to_string(),
+        "approval_policy=\"never\"".to_string(),
+        "-c".to_string(),
+        "sandbox_mode=\"workspace-write\"".to_string(),
+        "-c".to_string(),
+        format!("model_reasoning_effort=\"{}\"", codex_effort),
+        // Codex tasks in Claude Board are unattended execution jobs, so use
+        // the lower-latency service tier consistently instead of relying on a
+        // user's current interactive CLI toggle.
+        "-c".to_string(),
+        "service_tier=\"fast\"".to_string(),
+        "-c".to_string(),
+        "features.fast_mode=true".to_string(),
+    ];
+
+    if let Some(path) = resolve_mcp_sidecar() {
+        let path = serde_json::to_string(&path.to_string_lossy()).unwrap_or_else(|_| "\"\"".into());
+        let url = serde_json::to_string(&format!("http://localhost:{}", mcp_server_port))
+            .unwrap_or_else(|_| "\"\"".into());
+        for value in [
+            "mcp_servers.claude-board.command=\"node\"".to_string(),
+            format!("mcp_servers.claude-board.args=[{}]", path),
+            format!("mcp_servers.claude-board.env={{CLAUDE_BOARD_URL={}}}", url),
+            "mcp_servers.claude-board.required=true".to_string(),
+        ] {
+            args.extend(["-c".to_string(), value]);
+        }
+    } else {
+        log::warn!(
+            "MCP sidecar not found; Codex tasks will run without claude-board MCP tools. Looked in: {}",
+            sidecar_search_description()
+        );
+    }
+
+    if let Some(id) = resume_session.map(str::trim).filter(|id| !id.is_empty()) {
+        args.extend(["resume".to_string(), id.to_string(), prompt.to_string()]);
+    } else {
+        args.push(prompt.to_string());
+    }
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agent_args(
+    provider: AgentProvider,
+    prompt: &str,
+    model: &str,
+    effort: &str,
+    permission_mode: &str,
+    allowed_tools: &str,
+    mcp_server_port: u16,
+    resume_session: Option<&str>,
+) -> Vec<String> {
+    match provider {
+        AgentProvider::Claude => build_claude_args(
+            prompt,
+            model,
+            effort,
+            permission_mode,
+            allowed_tools,
+            mcp_server_port,
+            resume_session,
+        ),
+        AgentProvider::Codex => build_codex_args(
+            prompt,
+            model,
+            effort,
+            permission_mode,
+            allowed_tools,
+            mcp_server_port,
+            resume_session,
+        ),
+    }
+}
+
 /// Handle process output, track events, and update task state on completion.
 #[allow(clippy::too_many_arguments)]
 fn handle_process_lifecycle(
@@ -2173,6 +2310,8 @@ fn handle_process_lifecycle(
     task_key: Option<&str>,
     attach_dir: &Path,
     project_working_dir: &str,
+    provider: AgentProvider,
+    model: &str,
 ) {
     let pid = child.id();
     ACTIVE_PROCESSES.lock().insert(
@@ -2249,7 +2388,14 @@ fn handle_process_lifecycle(
                 continue;
             }
             match serde_json::from_str::<serde_json::Value>(&line) {
-                Ok(event) => super::events::handle_event(task_id, &event, db, app, &EVENT_CTX),
+                Ok(event) => match provider {
+                    AgentProvider::Claude => {
+                        super::events::handle_event(task_id, &event, db, app, &EVENT_CTX)
+                    }
+                    AgentProvider::Codex => super::codex_events::handle_event(
+                        task_id, &event, model, db, app, &EVENT_CTX,
+                    ),
+                },
                 Err(_) => {
                     tasks::add_log(db, task_id, &line, "claude", None);
                 }
@@ -2276,6 +2422,7 @@ fn handle_process_lifecycle(
     if was_user_stopped {
         tasks::add_log(db, task_id, "Task stopped by user.", "system", None);
         generate_lifecycle_summary(task_id, db);
+        crate::db::workspaces::record_task_handoff(db, task_id);
         cleanup_task_worktree(task_id, project_working_dir);
         emit_task_updated(db, app, task_id);
         app.emit(
@@ -2301,7 +2448,7 @@ fn handle_process_lifecycle(
         tasks::add_log(
             db,
             task_id,
-            "Claude finished successfully.",
+            &format!("{} finished successfully.", provider.name()),
             "success",
             None,
         );
@@ -2469,7 +2616,7 @@ fn handle_process_lifecycle(
         tasks::add_log(
             db,
             task_id,
-            &format!("Claude exited with code {}.", status),
+            &format!("{} exited with code {}.", provider.name(), status),
             "error",
             None,
         );
@@ -2677,12 +2824,14 @@ fn start_inner(
         &parent_contexts,
         template.as_ref(),
         Some(project),
+        &crate::db::workspaces::context_envelope(&db, task.project_id, Some(task.id)),
     );
     let prompt = match resume {
         Some(r) => build_resume_prompt(r, &prompt),
         None => prompt,
     };
     let model = task.model.as_deref().unwrap_or("sonnet");
+    let provider = AgentProvider::for_model(model);
     let effort = task.thinking_effort.as_deref().unwrap_or("medium");
     let permission_mode = project.permission_mode.as_deref().unwrap_or("auto-accept");
     let allowed_tools = project.allowed_tools.as_deref().unwrap_or("");
@@ -2728,8 +2877,11 @@ fn start_inner(
         &db,
         task_id,
         &format!(
-            "Model: {} | Effort: {} | Permissions: {}",
-            model, effort, permission_mode
+            "Provider: {} | Model: {} | Effort: {} | Permissions: {}",
+            provider.name(),
+            model,
+            effort,
+            permission_mode
         ),
         "info",
         None,
@@ -2738,8 +2890,8 @@ fn start_inner(
         &db,
         task.project_id,
         Some(task_id),
-        "claude_started",
-        &format!("Claude started: {}", task.title),
+        "agent_started",
+        &format!("{} started: {}", provider.name(), task.title),
         None,
     );
 
@@ -2747,7 +2899,8 @@ fn start_inner(
     // one; sessions expire, and Claude falling back to a fresh one is recoverable
     // because the answer and the original task are both in the prompt.
     let resume_session = resume.and(task.claude_session_id.as_deref());
-    let args = build_claude_args(
+    let args = build_agent_args(
+        provider,
         &prompt,
         model,
         effort,
@@ -2761,9 +2914,10 @@ fn start_inner(
     let project_id = task.project_id;
     let task_title = task.title.clone();
     let task_key = task.task_key.clone();
+    let model_for_run = model.to_string();
 
     std::thread::spawn(move || {
-        let mut cmd = crate::child_env::claude_command();
+        let mut cmd = provider.command();
         cmd.args(&args)
             .current_dir(&effective_dir)
             .stdout(Stdio::piped())
@@ -2779,7 +2933,7 @@ fn start_inner(
                 tasks::add_log(
                     &db,
                     task_id,
-                    &format!("Failed to start Claude: {}", e),
+                    &format!("Failed to start {}: {}", provider.name(), e),
                     "error",
                     None,
                 );
@@ -2806,6 +2960,8 @@ fn start_inner(
             task_key.as_deref(),
             &attach_dir,
             &project_working_dir,
+            provider,
+            &model_for_run,
         );
     });
 
@@ -2922,6 +3078,7 @@ After all checks, you MUST output this exact JSON block as your final output:
     let config = EngineConfig::from_project(project);
     let model_str = config.auto_test_model.clone();
     let model: &str = &model_str;
+    let provider = AgentProvider::for_model(model);
     let permission_mode = project.permission_mode.as_deref().unwrap_or("auto-accept");
     let allowed_tools = project.allowed_tools.as_deref().unwrap_or("");
 
@@ -2964,7 +3121,8 @@ After all checks, you MUST output this exact JSON block as your final output:
     )
     .ok();
 
-    let args = build_claude_args(
+    let args = build_agent_args(
+        provider,
         &test_prompt,
         model,
         "low",
@@ -2984,7 +3142,7 @@ After all checks, you MUST output this exact JSON block as your final output:
     let task_key = task.task_key.clone();
 
     std::thread::spawn(move || {
-        let mut cmd = crate::child_env::claude_command();
+        let mut cmd = provider.command();
         cmd.args(&args)
             .current_dir(&effective_dir)
             .stdout(Stdio::piped())
@@ -3073,20 +3231,36 @@ After all checks, you MUST output this exact JSON block as your final output:
                 }
                 match serde_json::from_str::<serde_json::Value>(&line) {
                     Ok(event) => {
-                        // Collect text for report extraction
-                        if let Some(blocks) =
-                            event.pointer("/message/content").and_then(|c| c.as_array())
-                        {
-                            for block in blocks {
-                                if block.get("type").and_then(|v| v.as_str()) == Some("text") {
-                                    if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                                        full_text.push_str(text);
+                        match provider {
+                            AgentProvider::Claude => {
+                                // Collect text for report extraction
+                                if let Some(blocks) =
+                                    event.pointer("/message/content").and_then(|c| c.as_array())
+                                {
+                                    for block in blocks {
+                                        if block.get("type").and_then(|v| v.as_str())
+                                            == Some("text")
+                                        {
+                                            if let Some(text) =
+                                                block.get("text").and_then(|v| v.as_str())
+                                            {
+                                                full_text.push_str(text);
+                                            }
+                                        }
                                     }
                                 }
+                                super::events::handle_event(task_id, &event, &db, &app, &EVENT_CTX);
+                            }
+                            AgentProvider::Codex => {
+                                if let Some(text) = super::codex_events::agent_message_text(&event)
+                                {
+                                    full_text.push_str(text);
+                                }
+                                super::codex_events::handle_event(
+                                    task_id, &event, &model_str, &db, &app, &EVENT_CTX,
+                                );
                             }
                         }
-                        // Route through the standard event handler for rich terminal output
-                        super::events::handle_event(task_id, &event, &db, &app, &EVENT_CTX);
                     }
                     Err(_) => {
                         tasks::add_log(&db, task_id, &line, "claude", None);
@@ -5067,6 +5241,60 @@ mod tests {
         assert!(!base(None).contains(&"--resume".to_string()));
         assert!(!base(Some("")).contains(&"--resume".to_string()));
         assert!(!base(Some("   ")).contains(&"--resume".to_string()));
+    }
+
+    #[test]
+    fn codex_models_select_the_codex_provider() {
+        assert_eq!(
+            AgentProvider::for_model("gpt-5.6-sol"),
+            AgentProvider::Codex
+        );
+        assert_eq!(AgentProvider::for_model("o3"), AgentProvider::Codex);
+        assert_eq!(
+            AgentProvider::for_model("claude-opus-5"),
+            AgentProvider::Claude
+        );
+        assert_eq!(AgentProvider::for_model("opus"), AgentProvider::Claude);
+    }
+
+    #[test]
+    fn codex_args_are_noninteractive_sandboxed_jsonl() {
+        let args = build_codex_args(
+            "do the work",
+            "gpt-5.6-sol",
+            "max",
+            "auto-accept",
+            "",
+            4000,
+            None,
+        );
+
+        assert_eq!(args.first().map(String::as_str), Some("exec"));
+        assert!(args.contains(&"--json".to_string()));
+        assert!(args.contains(&"gpt-5.6-sol".to_string()));
+        assert!(args.contains(&"approval_policy=\"never\"".to_string()));
+        assert!(args.contains(&"sandbox_mode=\"workspace-write\"".to_string()));
+        assert!(args.contains(&"model_reasoning_effort=\"xhigh\"".to_string()));
+        assert!(args.contains(&"service_tier=\"fast\"".to_string()));
+        assert!(args.contains(&"features.fast_mode=true".to_string()));
+        assert!(!args.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("do the work"));
+    }
+
+    #[test]
+    fn codex_resume_names_the_session_instead_of_using_the_picker() {
+        let args = build_codex_args(
+            "continue",
+            "gpt-5.6-terra",
+            "medium",
+            "auto-accept",
+            "",
+            4000,
+            Some("session-id"),
+        );
+        let resume = args.iter().position(|arg| arg == "resume").expect("resume");
+        assert_eq!(args.get(resume + 1).map(String::as_str), Some("session-id"));
+        assert_eq!(args.get(resume + 2).map(String::as_str), Some("continue"));
     }
 
     #[test]

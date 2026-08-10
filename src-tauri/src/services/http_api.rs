@@ -1,4 +1,4 @@
-use crate::db::{self, activity, attachments, projects, settings, stats, tasks};
+use crate::db::{self, activity, attachments, projects, settings, stats, tasks, workspaces};
 /// Lightweight HTTP API for MCP server communication.
 /// The MCP server (Node.js sidecar) talks to this API to manage tasks.
 use axum::{
@@ -36,6 +36,8 @@ pub(crate) fn router() -> Router {
         .route("/api/projects", get(list_projects))
         .route("/api/projects/summary", get(projects_summary))
         .route("/api/projects/{id}", get(get_project))
+        .route("/api/projects/{id}/roots", get(workspace_roots).put(update_workspace_roots))
+        .route("/api/projects/{id}/memory", get(project_memory))
         // Tasks
         .route(
             "/api/projects/{project_id}/tasks",
@@ -49,6 +51,7 @@ pub(crate) fn router() -> Router {
         .route("/api/tasks/{id}/detail", get(task_detail))
         .route("/api/tasks/{id}/logs", get(task_logs))
         .route("/api/tasks/{id}/revisions", get(task_revisions))
+        .route("/api/tasks/{id}/roots", get(task_reference_roots))
         // Blockers
         .route("/api/tasks/{id}/blockers", post(raise_blocker))
         .route("/api/tasks/{id}/blockers/open", get(open_blocker))
@@ -85,6 +88,33 @@ async fn get_project(Path(id): Path<i64>) -> impl IntoResponse {
     }
 }
 
+async fn workspace_roots(Path(id): Path<i64>) -> Json<serde_json::Value> {
+    let db = db::get_db();
+    if let Some(project) = projects::get_by_id(&db, id) {
+        workspaces::ensure_legacy_root(&db, id, &project.working_dir);
+    }
+    Json(to_json(&workspaces::list_roots(&db, id)))
+}
+
+#[derive(Deserialize)]
+struct UpdateRootsBody { roots: Vec<workspaces::WorkspaceRootInput> }
+
+async fn update_workspace_roots(Path(id): Path<i64>, Json(body): Json<UpdateRootsBody>) -> impl IntoResponse {
+    let db = db::get_db();
+    let Some(project) = projects::get_by_id(&db, id) else { return StatusCode::NOT_FOUND.into_response(); };
+    match workspaces::replace_roots(&db, id, &body.roots, &project.working_dir) {
+        Ok(roots) => Json(to_json(&roots)).into_response(),
+        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LimitQuery { limit: Option<i64> }
+
+async fn project_memory(Path(id): Path<i64>, Query(query): Query<LimitQuery>) -> Json<serde_json::Value> {
+    Json(to_json(&workspaces::list_memory(&db::get_db(), id, query.limit.unwrap_or(50).clamp(1, 200))))
+}
+
 async fn list_tasks(Path(project_id): Path<i64>) -> Json<serde_json::Value> {
     Json(to_json(&tasks::get_by_project(&db::get_db(), project_id)))
 }
@@ -100,6 +130,8 @@ struct CreateTaskBody {
     thinking_effort: Option<String>,
     tags: Option<String>,
     parent_task_id: Option<i64>,
+    primary_root_id: Option<i64>,
+    reference_root_ids: Option<Vec<i64>>,
 }
 
 async fn create_task(
@@ -120,6 +152,9 @@ async fn create_task(
         None,
         body.tags.as_deref(),
     );
+    if let Err(e) = workspaces::set_task_roots(&db, id, body.primary_root_id, body.reference_root_ids.as_deref().unwrap_or(&[])) {
+        log::error!("set task roots via HTTP: {}", e);
+    }
     // Link as sub-task if parent_task_id provided
     if let Some(parent_id) = body.parent_task_id {
         if tasks::get_by_id(&db, parent_id).is_some() {
@@ -140,6 +175,10 @@ async fn get_task(Path(id): Path<i64>) -> impl IntoResponse {
     }
 }
 
+async fn task_reference_roots(Path(id): Path<i64>) -> Json<serde_json::Value> {
+    Json(to_json(&workspaces::task_reference_ids(&db::get_db(), id)))
+}
+
 #[derive(Deserialize)]
 struct UpdateTaskBody {
     title: Option<String>,
@@ -150,6 +189,8 @@ struct UpdateTaskBody {
     model: Option<String>,
     thinking_effort: Option<String>,
     tags: Option<String>,
+    primary_root_id: Option<i64>,
+    reference_root_ids: Option<Vec<i64>>,
 }
 
 async fn update_task(Path(id): Path<i64>, Json(body): Json<UpdateTaskBody>) -> impl IntoResponse {
@@ -181,6 +222,10 @@ async fn update_task(Path(id): Path<i64>, Json(body): Json<UpdateTaskBody>) -> i
         task.role_id,
         body.tags.as_deref().or(task.tags.as_deref()),
     );
+    if body.primary_root_id.is_some() || body.reference_root_ids.is_some() {
+        let references = body.reference_root_ids.unwrap_or_else(|| workspaces::task_reference_ids(&db, id));
+        let _ = workspaces::set_task_roots(&db, id, body.primary_root_id.or(task.primary_root_id), &references);
+    }
     match tasks::get_by_id(&db, id) {
         Some(updated) => Json(to_json(&updated)).into_response(),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -287,13 +332,7 @@ async fn project_stats(Path(pid): Path<i64>) -> Json<serde_json::Value> {
 }
 
 async fn claude_usage() -> Json<serde_json::Value> {
-    let db = db::get_db();
-    Json(serde_json::json!({
-        "usage": stats::get_global_usage(&db),
-        "models": stats::get_global_model_breakdown(&db),
-        "timeline": stats::get_usage_timeline(&db),
-        "limits": stats::get_claude_limits(&db),
-    }))
+    Json(crate::commands::stats::ai_usage_snapshot())
 }
 
 #[derive(Deserialize)]
@@ -325,6 +364,12 @@ async fn get_settings() -> Json<serde_json::Value> {
 async fn update_settings(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
     let db = db::get_db();
     let mut current = settings::get(&db);
+    if let Some(v) = body.get("launch_at_startup").and_then(|v| v.as_bool()) {
+        current.launch_at_startup = v;
+    }
+    if let Some(v) = body.get("minimize_to_tray").and_then(|v| v.as_bool()) {
+        current.minimize_to_tray = v;
+    }
     if let Some(v) = body.get("confirm_before_delete").and_then(|v| v.as_bool()) {
         current.confirm_before_delete = v;
     }
@@ -342,6 +387,42 @@ async fn update_settings(Json(body): Json<serde_json::Value>) -> Json<serde_json
     }
     if let Some(v) = body.get("sound_enabled").and_then(|v| v.as_bool()) {
         current.sound_enabled = v;
+    }
+    if let Some(v) = body.get("notify_task_completed").and_then(|v| v.as_bool()) {
+        current.notify_task_completed = v;
+    }
+    if let Some(v) = body.get("notify_task_failed").and_then(|v| v.as_bool()) {
+        current.notify_task_failed = v;
+    }
+    if let Some(v) = body.get("notify_task_started").and_then(|v| v.as_bool()) {
+        current.notify_task_started = v;
+    }
+    if let Some(v) = body
+        .get("notify_revision_requested")
+        .and_then(|v| v.as_bool())
+    {
+        current.notify_revision_requested = v;
+    }
+    if let Some(v) = body.get("notify_queue_started").and_then(|v| v.as_bool()) {
+        current.notify_queue_started = v;
+    }
+    if let Some(v) = body.get("notify_blocker_raised").and_then(|v| v.as_bool()) {
+        current.notify_blocker_raised = v;
+    }
+    if let Some(v) = body.get("model_favorites") {
+        if let Ok(value) = serde_json::from_value(v.clone()) {
+            current.model_favorites = value;
+        }
+    }
+    if let Some(v) = body.get("model_order") {
+        if let Ok(value) = serde_json::from_value(v.clone()) {
+            current.model_order = value;
+        }
+    }
+    if let Some(v) = body.get("quick_presets") {
+        if let Ok(value) = serde_json::from_value(v.clone()) {
+            current.quick_presets = value;
+        }
     }
     settings::update(&db, &current);
     Json(to_json(&current))

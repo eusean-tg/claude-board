@@ -30,7 +30,15 @@ describe('useModels', () => {
 
     const { result } = renderHook(() => useModels());
     await waitFor(() => expect(result.current.models.length).toBeGreaterThan(0));
-    expect(result.current.models.map((m) => m.value)).toEqual(['haiku', 'sonnet', 'opus']);
+    expect(result.current.models.map((m) => m.value)).toEqual([
+      'haiku',
+      'sonnet',
+      'opus',
+      'claude-opus-5',
+      'gpt-5.6-sol',
+      'gpt-5.6-terra',
+      'gpt-5.6-luna',
+    ]);
   });
 
   it('shares one in-flight request across concurrent callers', async () => {

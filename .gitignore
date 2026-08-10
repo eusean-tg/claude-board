@@ -28,7 +28,10 @@ logs/
 # Signing keys
 src-tauri/keys/
 
-scripts/
+# Keep local helper scripts ignored, but track the MCP bundler required by the
+# package.json and Tauri build hooks.
+scripts/*
+!scripts/bundle-mcp.mjs
 # vault-bridge
 .vault.json
 

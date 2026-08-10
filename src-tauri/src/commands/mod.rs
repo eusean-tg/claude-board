@@ -22,3 +22,4 @@ pub mod tasks;
 pub mod templates;
 pub mod webhooks;
 pub mod workflows;
+pub mod workspaces;
