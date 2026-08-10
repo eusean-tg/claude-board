@@ -28,7 +28,6 @@ logs/
 # Signing keys
 src-tauri/keys/
 
-scripts/
 # vault-bridge
 .vault.json
 
