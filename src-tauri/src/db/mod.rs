@@ -9,6 +9,7 @@ pub mod dependencies;
 pub mod discussion;
 pub mod git_resources;
 pub mod model_catalog;
+pub mod orchestrator;
 pub mod projects;
 pub mod roadmap;
 pub mod roles;

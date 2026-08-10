@@ -2333,7 +2333,7 @@ fn mcp_sidecar_candidates(exe_dir: &Path, resource_dir: Option<&Path>) -> Vec<Pa
 }
 
 /// The first candidate that exists, or `None` when the sidecar is missing.
-fn resolve_mcp_sidecar() -> Option<PathBuf> {
+pub(crate) fn resolve_mcp_sidecar() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
     let resource_dir = crate::app_handle().and_then(|app| {
@@ -2347,7 +2347,7 @@ fn resolve_mcp_sidecar() -> Option<PathBuf> {
 
 /// The candidate list as one line, so a failure names every path that was tried
 /// rather than only the last one.
-fn sidecar_search_description() -> String {
+pub(crate) fn sidecar_search_description() -> String {
     let Ok(exe) = std::env::current_exe() else {
         return "<the executable's own path could not be read>".to_string();
     };

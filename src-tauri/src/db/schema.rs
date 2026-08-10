@@ -110,6 +110,53 @@ pub fn create_tables(conn: &Connection) {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_project_memory_task_completion
             ON project_memory_entries(task_id, kind) WHERE task_id IS NOT NULL AND kind='completion';
 
+        CREATE TABLE IF NOT EXISTS orchestrator_threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            parent_thread_id INTEGER,
+            forked_from_message_id INTEGER,
+            kind TEXT NOT NULL DEFAULT 'main',
+            title TEXT NOT NULL DEFAULT 'Team Lead',
+            provider TEXT NOT NULL DEFAULT 'claude',
+            model TEXT NOT NULL DEFAULT 'sonnet',
+            effort TEXT NOT NULL DEFAULT 'high',
+            speed TEXT NOT NULL DEFAULT 'standard',
+            status TEXT NOT NULL DEFAULT 'idle',
+            session_id TEXT,
+            resolved_model TEXT,
+            context_summary TEXT NOT NULL DEFAULT '',
+            merge_summary TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            total_cost REAL NOT NULL DEFAULT 0,
+            last_error TEXT,
+            is_primary INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (parent_thread_id) REFERENCES orchestrator_threads(id) ON DELETE SET NULL,
+            FOREIGN KEY (forked_from_message_id) REFERENCES orchestrator_messages(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS orchestrator_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            thread_id INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL DEFAULT '',
+            message_kind TEXT NOT NULL DEFAULT 'message',
+            metadata TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (thread_id) REFERENCES orchestrator_threads(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_threads_project
+            ON orchestrator_threads(project_id, is_primary DESC, updated_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_orchestrator_primary_thread
+            ON orchestrator_threads(project_id) WHERE is_primary=1;
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_messages_thread
+            ON orchestrator_messages(thread_id, id);
+
         CREATE TABLE IF NOT EXISTS task_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, message TEXT NOT NULL,
             log_type TEXT DEFAULT 'info' CHECK(log_type IN ('info','error','success','claude','tool','tool_result','system')),

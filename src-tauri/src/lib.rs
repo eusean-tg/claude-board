@@ -437,6 +437,12 @@ pub fn run() {
             commands::workflows::delete_workflow_template,
             commands::workflows::apply_workflow_template,
             commands::chat::chat_send,
+            commands::chat::get_orchestrator,
+            commands::chat::list_orchestrator_threads,
+            commands::chat::get_orchestrator_messages,
+            commands::chat::update_orchestrator_settings,
+            commands::chat::orchestrator_send,
+            commands::chat::stop_orchestrator,
             // Roadmap (GSD)
             commands::roadmap::get_milestones,
             commands::roadmap::create_milestone,

@@ -303,6 +303,13 @@ export const api = {
         resetCircuitBreaker: (id) => tauriCall('reset_circuit_breaker', { id }),
         // ─── AI Chat ───
         chatSend: (projectId, message, model) => tauriCall('chat_send', { projectId, message, model: model || null }),
+        getOrchestrator: (projectId) => tauriCall('get_orchestrator', { projectId }),
+        listOrchestratorThreads: (projectId, includeArchived = false) => tauriCall('list_orchestrator_threads', { projectId, includeArchived }),
+        getOrchestratorMessages: (threadId) => tauriCall('get_orchestrator_messages', { threadId }),
+        updateOrchestratorSettings: (threadId, provider, model, effort) =>
+          tauriCall('update_orchestrator_settings', { threadId, provider, model, effort }),
+        orchestratorSend: (threadId, message) => tauriCall('orchestrator_send', { threadId, message, mcpPort: MCP_PORT }),
+        stopOrchestrator: (threadId) => tauriCall('stop_orchestrator', { threadId }),
         // ─── Roadmap (GSD) ───
         getMilestones: (projectId) => tauriCall('get_milestones', { projectId }),
         createMilestone: (projectId, version, title, description) =>
