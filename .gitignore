@@ -12,10 +12,10 @@ src-tauri/target/
 # Environment
 .env
 
-# Claude
+# Claude — per-developer agent config. CLAUDE.md itself is tracked: it holds the
+# repo conventions every contributor's agent needs.
 .claude/
 .mcp.json
-CLAUDE.md
 .planning/
 
 # OS
