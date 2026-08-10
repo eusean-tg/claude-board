@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, CircleStop, Loader2, Send, Settings2, Sparkles, User, X } from 'lucide-react';
+import { Archive, Bot, CircleStop, GitMerge, Loader2, Plus, Send, Settings2, Sparkles, User, X } from 'lucide-react';
 import MDEditor from '@uiw/react-md-editor';
 import { api } from '../../lib/api';
 import { getEffortOptionsForModel, getModelProvider, normalizeEffortForModel } from '../../lib/constants';
@@ -9,14 +9,30 @@ import { getModelLabel, useModels } from '../../lib/useModels';
 
 export default function ChatSidebar({ projectId, projectName, onClose }) {
   const { models } = useModels();
-  const [thread, setThread] = useState(null);
+  const [threads, setThreads] = useState([]);
+  const [activeThreadId, setActiveThreadId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
-  const [sending, setSending] = useState(false);
+  const [sendingThreadIds, setSendingThreadIds] = useState(() => new Set());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [error, setError] = useState(null);
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
+  const activeThreadIdRef = useRef(null);
+  const thread = threads.find((item) => item.id === activeThreadId) || null;
+
+  useEffect(() => {
+    activeThreadIdRef.current = activeThreadId;
+  }, [activeThreadId]);
+
+  const updateThread = (threadId, next) => {
+    setThreads((current) =>
+      current.map((item) => {
+        if (item.id !== threadId) return item;
+        return typeof next === 'function' ? next(item) : { ...item, ...next };
+      }),
+    );
+  };
 
   const loadMessages = async (threadId) => {
     const rows = await api.getOrchestratorMessages(threadId);
@@ -26,14 +42,18 @@ export default function ChatSidebar({ projectId, projectName, onClose }) {
   useEffect(() => {
     if (!projectId || !IS_TAURI) return;
     let active = true;
-    setThread(null);
+    setThreads([]);
+    setActiveThreadId(null);
     setMessages([]);
     setError(null);
     api
       .getOrchestrator(projectId)
       .then(async (next) => {
         if (!active) return;
-        setThread(next);
+        const allThreads = await api.listOrchestratorThreads(projectId);
+        if (!active) return;
+        setThreads(allThreads?.length ? allThreads : [next]);
+        setActiveThreadId(next.id);
         const rows = await api.getOrchestratorMessages(next.id);
         if (active) setMessages(rows || []);
       })
@@ -45,14 +65,14 @@ export default function ChatSidebar({ projectId, projectName, onClose }) {
 
   useEffect(() => {
     inputRef.current?.focus();
-  }, [thread?.id]);
+  }, [activeThreadId]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, sending]);
+  }, [messages, sendingThreadIds]);
 
   const effortOptions = useMemo(() => getEffortOptionsForModel(thread?.model), [thread?.model]);
-  const busy = sending || thread?.status === 'running';
+  const busy = !!thread && (sendingThreadIds.has(thread.id) || thread.status === 'running');
   const totalTokens = (thread?.input_tokens || 0) + (thread?.output_tokens || 0);
 
   const saveSettings = async (model, effort = thread?.effort || 'medium') => {
@@ -62,7 +82,7 @@ export default function ChatSidebar({ projectId, projectName, onClose }) {
     setError(null);
     try {
       const updated = await api.updateOrchestratorSettings(thread.id, provider, model, normalizedEffort);
-      setThread(updated);
+      updateThread(thread.id, updated);
     } catch (reason) {
       setError(reason.message || String(reason));
     }
@@ -77,19 +97,23 @@ export default function ChatSidebar({ projectId, projectName, onClose }) {
       ...current,
       { id: `pending-${Date.now()}`, role: 'user', content, message_kind: 'message' },
     ]);
-    setSending(true);
-    setThread((current) => ({ ...current, status: 'running' }));
+    setSendingThreadIds((current) => new Set(current).add(thread.id));
+    updateThread(thread.id, { status: 'running' });
     try {
       const response = await api.orchestratorSend(thread.id, content);
-      setThread(response.thread);
-      await loadMessages(thread.id);
+      updateThread(thread.id, response.thread);
+      if (activeThreadIdRef.current === thread.id) await loadMessages(thread.id);
     } catch (reason) {
       setError(reason.message || String(reason));
-      const refreshed = await api.getOrchestrator(projectId).catch(() => null);
-      if (refreshed) setThread(refreshed);
-      await loadMessages(thread.id).catch(() => {});
+      const refreshed = (await api.listOrchestratorThreads(projectId).catch(() => [])) || [];
+      if (refreshed.length) setThreads(refreshed);
+      if (activeThreadIdRef.current === thread.id) await loadMessages(thread.id).catch(() => {});
     } finally {
-      setSending(false);
+      setSendingThreadIds((current) => {
+        const next = new Set(current);
+        next.delete(thread.id);
+        return next;
+      });
       inputRef.current?.focus();
     }
   };
@@ -97,9 +121,56 @@ export default function ChatSidebar({ projectId, projectName, onClose }) {
   const stop = async () => {
     if (!thread) return;
     await api.stopOrchestrator(thread.id);
-    setSending(false);
-    setThread((current) => ({ ...current, status: 'idle' }));
+    setSendingThreadIds((current) => {
+      const next = new Set(current);
+      next.delete(thread.id);
+      return next;
+    });
+    updateThread(thread.id, { status: 'idle' });
     await loadMessages(thread.id).catch(() => {});
+  };
+
+  const selectThread = async (threadId) => {
+    setActiveThreadId(threadId);
+    setMessages([]);
+    setError(null);
+    await loadMessages(threadId).catch((reason) => setError(reason.message || String(reason)));
+  };
+
+  const createFork = async () => {
+    if (!thread) return;
+    setError(null);
+    try {
+      const fork = await api.forkOrchestratorThread(thread.id);
+      setThreads((current) => [...current, fork]);
+      await selectThread(fork.id);
+      setInput('');
+      inputRef.current?.focus();
+    } catch (reason) {
+      setError(reason.message || String(reason));
+    }
+  };
+
+  const archiveFork = async () => {
+    if (!thread || thread.is_primary) return;
+    const parentId = thread.parent_thread_id || threads.find((item) => item.is_primary)?.id;
+    await api.archiveOrchestratorThread(thread.id);
+    setThreads((current) => current.filter((item) => item.id !== thread.id));
+    if (parentId) await selectThread(parentId);
+  };
+
+  const mergeFork = async () => {
+    if (!thread || thread.is_primary || busy) return;
+    setError(null);
+    try {
+      await api.mergeOrchestratorThread(thread.id);
+      const parentId = thread.parent_thread_id || threads.find((item) => item.is_primary)?.id;
+      const refreshed = await api.listOrchestratorThreads(projectId);
+      setThreads(refreshed || []);
+      if (parentId) await selectThread(parentId);
+    } catch (reason) {
+      setError(reason.message || String(reason));
+    }
   };
 
   const handleKeyDown = (event) => {
@@ -124,6 +195,14 @@ export default function ChatSidebar({ projectId, projectName, onClose }) {
           </div>
         </div>
         <div className="flex items-center gap-1">
+          <button
+            onClick={createFork}
+            disabled={!thread}
+            className="p-1.5 rounded-lg text-surface-500 hover:text-claude hover:bg-surface-800 disabled:opacity-40"
+            title="Fork this conversation"
+          >
+            <Plus size={14} />
+          </button>
           {busy && (
             <button onClick={stop} className="p-1.5 rounded-lg text-red-400 hover:bg-red-500/10" title="Stop">
               <CircleStop size={14} />
@@ -141,6 +220,24 @@ export default function ChatSidebar({ projectId, projectName, onClose }) {
           </button>
         </div>
       </div>
+
+      {threads.length > 0 && (
+        <div className="flex items-center gap-1 overflow-x-auto border-b border-surface-800 px-2 py-1.5">
+          {threads.map((item) => (
+            <button
+              key={item.id}
+              onClick={() => selectThread(item.id)}
+              className={`flex min-w-0 max-w-[150px] items-center gap-1.5 rounded-md px-2 py-1 text-[10px] transition-colors ${item.id === activeThreadId ? 'bg-surface-700 text-surface-100' : 'text-surface-500 hover:bg-surface-800 hover:text-surface-300'}`}
+              title={item.title}
+            >
+              <span
+                className={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${item.status === 'running' ? 'animate-pulse bg-amber-400' : item.last_error ? 'bg-red-400' : 'bg-emerald-500'}`}
+              />
+              <span className="truncate">{item.is_primary ? 'Main' : item.title}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {settingsOpen && thread && (
         <div className="border-b border-surface-800 bg-surface-900/95 p-3 space-y-2">
@@ -194,6 +291,33 @@ export default function ChatSidebar({ projectId, projectName, onClose }) {
         <span>{thread ? getModelLabel(thread.model, models) : 'Loading Team Lead…'}</span>
         <span>{totalTokens > 0 ? `${formatTokens(totalTokens)} cumulative tokens` : 'Persistent project context'}</span>
       </div>
+
+      {thread && !thread.is_primary && (
+        <div className="flex items-center justify-between gap-2 border-b border-surface-800 bg-violet-500/5 px-3 py-2">
+          <div className="min-w-0">
+            <div className="text-[10px] font-medium text-violet-300">Parallel fork</div>
+            <div className="truncate text-[9px] text-surface-600">Independent session · merge the outcome when finished</div>
+          </div>
+          <div className="flex flex-shrink-0 items-center gap-1">
+            <button
+              onClick={mergeFork}
+              disabled={busy || !messages.some((message) => message.role === 'assistant')}
+              className="flex items-center gap-1 rounded-md bg-violet-500/15 px-2 py-1 text-[9px] text-violet-300 hover:bg-violet-500/25 disabled:opacity-40"
+              title="Merge the latest answer into the parent and archive this fork"
+            >
+              <GitMerge size={10} /> Merge & close
+            </button>
+            <button
+              onClick={archiveFork}
+              disabled={busy}
+              className="rounded-md p-1 text-surface-500 hover:bg-surface-800 hover:text-surface-300 disabled:opacity-40"
+              title="Archive without merging"
+            >
+              <Archive size={11} />
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4">
         {!thread && !error && (

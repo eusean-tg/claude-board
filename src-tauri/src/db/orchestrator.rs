@@ -148,6 +148,101 @@ pub fn messages(db: &DbPool, thread_id: i64) -> Vec<OrchestratorMessage> {
         .unwrap_or_default()
 }
 
+pub fn messages_through(
+    db: &DbPool,
+    thread_id: i64,
+    message_id: Option<i64>,
+) -> Vec<OrchestratorMessage> {
+    let conn = db.lock();
+    let mut stmt = match conn.prepare(
+        "SELECT * FROM orchestrator_messages WHERE thread_id=?1 AND (?2 IS NULL OR id<=?2) ORDER BY id",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return vec![],
+    };
+    stmt.query_map(params![thread_id, message_id], row_to_message)
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+pub fn create_fork(
+    db: &DbPool,
+    parent_thread_id: i64,
+    title: Option<&str>,
+) -> Result<OrchestratorThread, String> {
+    let parent = get(db, parent_thread_id).ok_or("Parent Team Lead conversation not found")?;
+    if parent.status == "archived" {
+        return Err("Cannot fork an archived conversation".into());
+    }
+    let fork_point = last_message_id(db, parent_thread_id);
+    let default_title = format!("Fork {}", list(db, parent.project_id, true).len());
+    let title = title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&default_title);
+    let conn = db.lock();
+    conn.execute(
+        "INSERT INTO orchestrator_threads(project_id,parent_thread_id,forked_from_message_id,kind,title,provider,model,effort,speed,status,context_summary,is_primary) VALUES(?1,?2,?3,'fork',?4,?5,?6,?7,?8,'idle',?9,0)",
+        params![
+            parent.project_id,
+            parent.id,
+            fork_point,
+            title,
+            parent.provider,
+            parent.model,
+            parent.effort,
+            parent.speed,
+            parent.context_summary,
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    let id = conn.last_insert_rowid();
+    conn.query_row(
+        "SELECT * FROM orchestrator_threads WHERE id=?1",
+        params![id],
+        row_to_thread,
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub fn archive(db: &DbPool, id: i64) -> Result<(), String> {
+    let thread = get(db, id).ok_or("Team Lead conversation not found")?;
+    if thread.is_primary {
+        return Err("The primary Team Lead conversation cannot be archived".into());
+    }
+    if thread.status == "running" {
+        return Err("Stop the conversation before archiving it".into());
+    }
+    let conn = db.lock();
+    conn.execute(
+        "UPDATE orchestrator_threads SET status='archived',updated_at=datetime('now','localtime') WHERE id=?1",
+        params![id],
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub fn set_merge_summary(db: &DbPool, id: i64, summary: &str) {
+    let conn = db.lock();
+    conn.execute(
+        "UPDATE orchestrator_threads SET merge_summary=?1,status='archived',updated_at=datetime('now','localtime') WHERE id=?2",
+        params![summary, id],
+    )
+    .ok();
+}
+
+pub fn latest_by_role(db: &DbPool, thread_id: i64, role: &str) -> Option<OrchestratorMessage> {
+    let conn = db.lock();
+    conn.query_row(
+        "SELECT * FROM orchestrator_messages WHERE thread_id=?1 AND role=?2 ORDER BY id DESC LIMIT 1",
+        params![thread_id, role],
+        row_to_message,
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 pub fn add_message(
     db: &DbPool,
     thread_id: i64,

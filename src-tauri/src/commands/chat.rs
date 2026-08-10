@@ -86,7 +86,13 @@ fn orchestrator_prompt(
     let project = projects::get_by_id(db, thread.project_id).ok_or("Project not found")?;
     let first_turn = thread.session_id.as_deref().unwrap_or("").is_empty();
     let transcript = if first_turn {
-        let messages = orchestrator::messages(db, thread.id);
+        let mut messages = thread
+            .parent_thread_id
+            .map(|parent_id| {
+                orchestrator::messages_through(db, parent_id, thread.forked_from_message_id)
+            })
+            .unwrap_or_default();
+        messages.extend(orchestrator::messages(db, thread.id));
         let prior = messages
             .iter()
             .rev()
@@ -433,6 +439,71 @@ pub fn get_orchestrator_messages(thread_id: i64) -> Vec<orchestrator::Orchestrat
 }
 
 #[tauri::command]
+pub fn fork_orchestrator_thread(
+    parent_thread_id: i64,
+    title: Option<String>,
+) -> Result<orchestrator::OrchestratorThread, String> {
+    orchestrator::create_fork(&db::get_db(), parent_thread_id, title.as_deref())
+}
+
+#[tauri::command]
+pub fn archive_orchestrator_thread(thread_id: i64) -> Result<(), String> {
+    if ACTIVE_ORCHESTRATORS.lock().contains_key(&thread_id) {
+        return Err("Stop the conversation before archiving it".into());
+    }
+    orchestrator::archive(&db::get_db(), thread_id)
+}
+
+#[tauri::command]
+pub fn merge_orchestrator_thread(
+    thread_id: i64,
+    summary: Option<String>,
+) -> Result<orchestrator::OrchestratorMessage, String> {
+    if ACTIVE_ORCHESTRATORS.lock().contains_key(&thread_id) {
+        return Err("Wait for the fork to finish before merging it".into());
+    }
+    let db = db::get_db();
+    let fork = orchestrator::get(&db, thread_id).ok_or("Fork not found")?;
+    let parent_id = fork
+        .parent_thread_id
+        .ok_or("The primary Team Lead conversation cannot be merged")?;
+    let latest = orchestrator::latest_by_role(&db, thread_id, "assistant")
+        .ok_or("The fork has no completed answer to merge")?;
+    let summary = summary
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| latest.content.clone());
+    let content = format!(
+        "## Merged fork: {}\n\n{}\n\n_The complete fork transcript remains archived as conversation #{}._",
+        fork.title, summary, fork.id
+    );
+    let metadata = serde_json::json!({
+        "forkThreadId": fork.id,
+        "forkedFromMessageId": fork.forked_from_message_id,
+        "title": fork.title,
+    })
+    .to_string();
+    let message = orchestrator::add_message(
+        &db,
+        parent_id,
+        "system",
+        &content,
+        "fork_merge",
+        Some(&metadata),
+    )?;
+    {
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO project_memory_entries(project_id,kind,title,summary,details) VALUES(?1,'orchestrator_fork',?2,?3,?4)",
+            rusqlite::params![fork.project_id, fork.title, summary, metadata],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    orchestrator::set_merge_summary(&db, thread_id, &summary);
+    Ok(message)
+}
+
+#[tauri::command]
 pub fn update_orchestrator_settings(
     thread_id: i64,
     provider: String,
@@ -663,5 +734,25 @@ mod tests {
         assert_eq!(codex.response, "done");
         assert_eq!(codex.session_id.as_deref(), Some("x-1"));
         assert_eq!(codex.input_tokens, 9);
+    }
+
+    #[test]
+    fn a_fork_snapshots_parent_history_and_merges_only_its_outcome() {
+        let db = test_db();
+        let project_id = projects::create(&db, "P", "forks", "/tmp/p", None, None, None, None);
+        let parent = orchestrator::get_or_create_primary(&db, project_id).unwrap();
+        let first =
+            orchestrator::add_message(&db, parent.id, "user", "question", "message", None).unwrap();
+        let fork = orchestrator::create_fork(&db, parent.id, Some("Parallel answer")).unwrap();
+        assert_eq!(fork.forked_from_message_id, Some(first.id));
+        assert_eq!(
+            orchestrator::messages_through(&db, parent.id, fork.forked_from_message_id).len(),
+            1
+        );
+        orchestrator::add_message(&db, fork.id, "assistant", "result", "message", None).unwrap();
+        let latest = orchestrator::latest_by_role(&db, fork.id, "assistant").unwrap();
+        assert_eq!(latest.content, "result");
+        orchestrator::set_merge_summary(&db, fork.id, "result");
+        assert_eq!(orchestrator::get(&db, fork.id).unwrap().status, "archived");
     }
 }

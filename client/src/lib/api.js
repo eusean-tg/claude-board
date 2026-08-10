@@ -306,6 +306,9 @@ export const api = {
         getOrchestrator: (projectId) => tauriCall('get_orchestrator', { projectId }),
         listOrchestratorThreads: (projectId, includeArchived = false) => tauriCall('list_orchestrator_threads', { projectId, includeArchived }),
         getOrchestratorMessages: (threadId) => tauriCall('get_orchestrator_messages', { threadId }),
+        forkOrchestratorThread: (parentThreadId, title = null) => tauriCall('fork_orchestrator_thread', { parentThreadId, title }),
+        archiveOrchestratorThread: (threadId) => tauriCall('archive_orchestrator_thread', { threadId }),
+        mergeOrchestratorThread: (threadId, summary = null) => tauriCall('merge_orchestrator_thread', { threadId, summary }),
         updateOrchestratorSettings: (threadId, provider, model, effort) =>
           tauriCall('update_orchestrator_settings', { threadId, provider, model, effort }),
         orchestratorSend: (threadId, message) => tauriCall('orchestrator_send', { threadId, message, mcpPort: MCP_PORT }),
