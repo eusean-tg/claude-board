@@ -348,6 +348,21 @@ pub fn get_agent_session(
         .ok()
 }
 
+pub fn agent_sessions_for_run(db: &DbPool, run_id: i64) -> Vec<FlowAgentSession> {
+    let conn = db.lock();
+    let mut stmt = match conn.prepare(
+        "SELECT * FROM flow_agent_sessions WHERE run_id=?1 ORDER BY agent_id",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return vec![],
+    };
+    let result = match stmt.query_map(params![run_id], row_to_session) {
+        Ok(rows) => rows.flatten().collect(),
+        Err(_) => vec![],
+    };
+    result
+}
+
 pub fn update_agent_session(
     db: &DbPool,
     run_id: i64,

@@ -302,10 +302,16 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
 
     let roots = db::workspaces::list_roots(db, project_id);
     let mut running_by_root = std::collections::HashMap::<Option<i64>, usize>::new();
+    let mut busy_agents = std::collections::HashSet::<(i64, i64)>::new();
     for running_task in all_tasks.iter().filter(|t| {
         t.status.as_deref() == Some(TaskStatus::InProgress.as_str())
             && (runner::is_running(t.id) || runner::is_starting(t.id))
     }) {
+        if let Some((run, node, _)) =
+            crate::db::flows::run_context_for_task(db, running_task.id)
+        {
+            busy_agents.insert((run.id, node.agent_id));
+        }
         let target_ids = db::workspaces::task_target_ids(db, running_task.id);
         for root_id in if target_ids.is_empty() {
             running_task.primary_root_id.into_iter().collect()
@@ -322,6 +328,11 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
             break;
         }
         if runner::is_running(task.id) || runner::is_starting(task.id) {
+            continue;
+        }
+        let agent_key = crate::db::flows::run_context_for_task(db, task.id)
+            .map(|(run, node, _)| (run.id, node.agent_id));
+        if agent_key.is_some_and(|key| busy_agents.contains(&key)) {
             continue;
         }
         let target_ids = db::workspaces::task_target_ids(db, task.id);
@@ -392,6 +403,9 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
             app.emit("task:updated", &val).ok();
         }
         started += 1;
+        if let Some(key) = agent_key {
+            busy_agents.insert(key);
+        }
         for root_id in target_ids {
             *running_by_root.entry(Some(root_id)).or_default() += 1;
         }

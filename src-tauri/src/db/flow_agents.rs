@@ -238,6 +238,18 @@ pub fn delete(db: &DbPool, id: i64) -> Result<(), AppError> {
     Ok(())
 }
 
+pub fn set_memory(db: &DbPool, id: i64, memory: &str) -> Result<(), AppError> {
+    let changed = db.lock().execute(
+        "UPDATE flow_agents SET memory=?2,memory_updated_at=datetime('now','localtime'),
+         updated_at=datetime('now','localtime') WHERE id=?1",
+        params![id, memory],
+    )?;
+    if changed == 0 {
+        return Err(AppError::NotFound("Flow agent not found".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

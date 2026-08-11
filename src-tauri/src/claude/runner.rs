@@ -382,7 +382,113 @@ fn existing_task_worktree(task_id: i64, working_dir: &str) -> Option<String> {
 /// continue work that is already there, and `ensure_task_worktree` would delete
 /// the worktree to build a clean one.
 pub(crate) fn resolve_resume_dir(task_id: i64, working_dir: &str) -> String {
+    if let Some(db) = db::get_db_if_initialized() {
+        if let Some((_, _, session)) = crate::db::flows::run_context_for_task(&db, task_id) {
+            if let Some(path) = session.worktree_path.filter(|path| Path::new(path).exists()) {
+                return path;
+            }
+        }
+    }
     existing_task_worktree(task_id, working_dir).unwrap_or_else(|| working_dir.to_string())
+}
+
+fn run_git(dir: &str, args: &[&str]) -> Result<String, String> {
+    let output = crate::child_env::command("git")
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+fn ensure_flow_agent_worktree(
+    task: &tasks::Task,
+    project: &projects::Project,
+    db: &DbPool,
+) -> Result<(String, Option<String>), String> {
+    let (run, _, session) = crate::db::flows::run_context_for_task(db, task.id)
+        .ok_or("Flow run context not found")?;
+    let group = crate::db::task_groups::get(db, run.group_id).ok_or("Flow task group not found")?;
+    let worktree = session
+        .worktree_path
+        .ok_or("Flow agent worktree path not recorded")?;
+    let root = project.working_dir.as_str();
+    run_git(root, &["rev-parse", "--is-inside-work-tree"])?;
+    if let Some(parent) = Path::new(&worktree).parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    if !Path::new(&worktree).exists() {
+        run_git(
+            root,
+            &["worktree", "add", "--detach", &worktree, &group.trunk_branch],
+        )?;
+    }
+    let dirty = run_git(&worktree, &["status", "--porcelain"])?;
+    if !dirty.is_empty() {
+        let label = format!("claude-board flow run {} agent recovery", run.id);
+        run_git(&worktree, &["stash", "push", "-u", "-m", &label])?;
+        tasks::add_log(
+            db,
+            task.id,
+            "Recovered a dirty shared agent worktree by stashing its changes.",
+            "system",
+            None,
+        );
+    }
+    let _ = run_git(&worktree, &["checkout", "--detach", "--quiet"]);
+    let slug = generate_branch_slug(&task.title);
+    let branch = sanitize_branch_name(&task.branch_name.clone().unwrap_or_else(|| {
+        format!(
+            "{}/task-{}-{}",
+            task.task_type.as_deref().unwrap_or("feature"),
+            task.id,
+            if slug.is_empty() {
+                format!("task-{}", task.id)
+            } else {
+                slug
+            }
+        )
+    }));
+    if branch_ref_exists(&branch, root) {
+        run_git(&worktree, &["checkout", "--quiet", &branch])?;
+    } else {
+        run_git(
+            &worktree,
+            &["checkout", "-b", &branch, &group.trunk_branch],
+        )?;
+    }
+    tasks::update_branch(db, task.id, &branch);
+    Ok((worktree, Some(branch)))
+}
+
+fn park_flow_agent_worktree(task_id: i64, db: &DbPool, clear_session: bool) {
+    let Some((run, node, session)) = crate::db::flows::run_context_for_task(db, task_id) else {
+        return;
+    };
+    if let Some(path) = session.worktree_path.as_deref().filter(|path| Path::new(path).exists()) {
+        if let Err(error) = run_git(path, &["checkout", "--detach", "--quiet"]) {
+            log::warn!("could not park flow agent worktree for task {task_id}: {error}");
+        }
+    }
+    if clear_session {
+        let _ = crate::db::flows::clear_agent_session(db, run.id, node.agent_id);
+    } else if let Some(task_session) = tasks::get_by_id(db, task_id)
+        .and_then(|task| task.claude_session_id)
+    {
+        let _ = crate::db::flows::update_agent_session(
+            db,
+            run.id,
+            node.agent_id,
+            Some(&task_session),
+            Some(task_id),
+        );
+    }
 }
 
 /// Why a task is being picked up again.
@@ -1209,6 +1315,7 @@ pub fn finish_group_if_complete(
     if let Err(e) = crate::db::task_groups::finish(db, group.id, status) {
         log::error!("could not close group {}: {}", group.id, e);
     }
+    crate::services::flows::finalize_run_for_group(db, group.id, status);
     if let Some(resource) = crate::db::git_resources::for_group(db, group.id) {
         let resource_status = match &outcome {
             BranchCleanup::Merged { .. } => "merged",
@@ -2755,7 +2862,11 @@ fn handle_process_lifecycle(
         tasks::add_log(db, task_id, "Task stopped by user.", "system", None);
         generate_lifecycle_summary(task_id, db);
         crate::db::workspaces::record_task_handoff(db, task_id);
-        cleanup_task_worktree(task_id, project_working_dir);
+        if crate::db::flows::run_context_for_task(db, task_id).is_some() {
+            park_flow_agent_worktree(task_id, db, false);
+        } else {
+            cleanup_task_worktree(task_id, project_working_dir);
+        }
         emit_task_updated(db, app, task_id);
         app.emit(
             "claude:finished",
@@ -2770,6 +2881,7 @@ fn handle_process_lifecycle(
 
     if status == 0 {
         scan_git_info(working_dir, task_id, db);
+        park_flow_agent_worktree(task_id, db, false);
 
         // PR creation moved to change_task_status (done transition) — not here
 
@@ -2987,7 +3099,11 @@ fn handle_process_lifecycle(
             serde_json::json!({"taskId": task_id, "taskKey": task_key, "title": task_title, "exitCode": status}),
         );
         // Clean up worktree on failure (will be re-created on retry)
-        cleanup_task_worktree(task_id, project_working_dir);
+        if crate::db::flows::run_context_for_task(db, task_id).is_some() {
+            park_flow_agent_worktree(task_id, db, true);
+        } else {
+            cleanup_task_worktree(task_id, project_working_dir);
+        }
         crate::services::queue::handle_task_failure(db, app, project_id, task_id);
     }
 
@@ -3120,7 +3236,11 @@ fn start_inner(
 
     // Create isolated worktree (or just branch) BEFORE building prompt so branch name is included in instructions
     let mut task_clone = task.clone();
-    let isolation = if resume.is_some() {
+    let flow_context = crate::db::flows::run_context_for_task(&db, task_id);
+    let isolation = if flow_context.is_some() {
+        ensure_flow_agent_worktree(task, project, &db)
+            .map(|(primary, branch)| (primary, vec![], branch))
+    } else if resume.is_some() {
         // A resume continues work that is already on disk. ensure_task_worktree
         // would remove the worktree and build a clean one whenever its in-memory
         // record is missing, which is always the case after a restart — and a
@@ -3281,7 +3401,17 @@ fn start_inner(
     // Build CLI arguments. A resume passes the stored session id when there is
     // one; sessions expire, and Claude falling back to a fresh one is recoverable
     // because the answer and the original task are both in the prompt.
-    let resume_session = resume.and(task.claude_session_id.as_deref());
+    let resume_session = if provider == AgentProvider::Claude {
+        resume
+            .and(task.claude_session_id.as_deref())
+            .or_else(|| {
+                flow_context
+                    .as_ref()
+                    .and_then(|(_, _, session)| session.claude_session_id.as_deref())
+            })
+    } else {
+        resume.and(task.claude_session_id.as_deref())
+    };
     let args = build_agent_args(
         provider,
         &prompt,
@@ -4339,6 +4469,135 @@ mod tests {
         crate::db::schema::create_tables(&conn);
         crate::db::schema::run_migrations(&conn);
         std::sync::Arc::new(Mutex::new(conn))
+    }
+
+    fn seed_flow_context(db: &DbPool, root: &Path, task_ids: &[i64]) -> (i64, i64, String) {
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO projects(id,name,slug,working_dir,pr_base_branch,auto_branch)
+                 VALUES(1,'Flow','flow',?1,'main',1)",
+                rusqlite::params![root.to_string_lossy()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO flow_agents(id,project_id,name) VALUES(7,1,'Builder')",
+                [],
+            )
+            .unwrap();
+            for task_id in task_ids {
+                conn.execute(
+                    "INSERT INTO tasks(id,project_id,title,task_type,status,agent_id)
+                     VALUES(?1,1,?2,'feature','backlog',7)",
+                    rusqlite::params![task_id, format!("Task {task_id}")],
+                )
+                .unwrap();
+            }
+        }
+        let trunk = "trunk/flow/session".to_string();
+        assert!(git(&["branch", &trunk, "main"], root));
+        let group_id = crate::db::task_groups::create(
+            db,
+            1,
+            &trunk,
+            "main",
+            *task_ids.last().unwrap(),
+            task_ids,
+        )
+        .unwrap();
+        let graph = crate::db::flows::FlowGraph {
+            nodes: task_ids
+                .iter()
+                .map(|task_id| crate::db::flows::FlowNode {
+                    id: format!("n{task_id}"),
+                    kind: "work".into(),
+                    agent_id: 7,
+                    title: format!("Task {task_id}"),
+                    description: String::new(),
+                    task_type: "feature".into(),
+                    acceptance_criteria: String::new(),
+                    model: String::new(),
+                    thinking_effort: String::new(),
+                    position: serde_json::Value::Null,
+                })
+                .collect(),
+            edges: vec![],
+            viewport: serde_json::Value::Null,
+        };
+        let run_id = crate::db::flows::create_run(db, None, 1, group_id, &graph).unwrap();
+        for task_id in task_ids {
+            crate::db::flows::add_run_node(
+                db,
+                run_id,
+                &format!("n{task_id}"),
+                *task_id,
+                7,
+                "work",
+            )
+            .unwrap();
+        }
+        let worktree = root
+            .join(".worktrees")
+            .join(format!("flow-a7-r{run_id}"))
+            .to_string_lossy()
+            .to_string();
+        crate::db::flows::create_agent_session(db, run_id, 7, Some(&worktree)).unwrap();
+        (run_id, group_id, worktree)
+    }
+
+    #[test]
+    fn sequential_flow_tasks_reuse_one_worktree_and_session() {
+        let root = repo("flow-agent-worktree");
+        let db = test_db();
+        let (run_id, _, worktree) = seed_flow_context(&db, &root, &[1201, 1202]);
+        let project = projects::get_by_id(&db, 1).unwrap();
+        let first = tasks::get_by_id(&db, 1201).unwrap();
+        let (first_dir, first_branch) = ensure_flow_agent_worktree(&first, &project, &db).unwrap();
+        assert_eq!(first_dir, worktree);
+        std::fs::write(Path::new(&first_dir).join("from-first.txt"), "shared\n").unwrap();
+        assert!(git(&["add", "."], Path::new(&first_dir)));
+        assert!(git(&["commit", "--quiet", "-m", "first"], Path::new(&first_dir)));
+        crate::db::tasks::update_claude_session(&db, 1201, "session-one");
+        park_flow_agent_worktree(1201, &db, false);
+        assert_eq!(
+            crate::db::flows::get_agent_session(&db, run_id, 7)
+                .unwrap()
+                .claude_session_id
+                .as_deref(),
+            Some("session-one")
+        );
+        assert!(git(&["checkout", "--quiet", "trunk/flow/session"], &root));
+        assert!(git(&["merge", "--quiet", "--no-edit", first_branch.as_deref().unwrap()], &root));
+        assert!(git(&["checkout", "--quiet", "main"], &root));
+
+        let second = tasks::get_by_id(&db, 1202).unwrap();
+        let (second_dir, _) = ensure_flow_agent_worktree(&second, &project, &db).unwrap();
+        assert_eq!(second_dir, worktree);
+        assert!(Path::new(&second_dir).join("from-first.txt").exists());
+        park_flow_agent_worktree(1202, &db, false);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_dirty_flow_worktree_is_stashed_before_the_next_task() {
+        let root = repo("flow-agent-dirty");
+        let db = test_db();
+        let (_, _, worktree) = seed_flow_context(&db, &root, &[1211, 1212]);
+        let project = projects::get_by_id(&db, 1).unwrap();
+        let first = tasks::get_by_id(&db, 1211).unwrap();
+        ensure_flow_agent_worktree(&first, &project, &db).unwrap();
+        std::fs::write(Path::new(&worktree).join("dirty.txt"), "unfinished\n").unwrap();
+        park_flow_agent_worktree(1211, &db, false);
+
+        let second = tasks::get_by_id(&db, 1212).unwrap();
+        ensure_flow_agent_worktree(&second, &project, &db).unwrap();
+
+        let status = run_git(&worktree, &["status", "--porcelain"]).unwrap();
+        let stashes = run_git(&worktree, &["stash", "list"]).unwrap();
+        assert!(status.is_empty());
+        assert!(stashes.contains("agent recovery"));
+        park_flow_agent_worktree(1212, &db, false);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Both types derive Deserialize, and serde leaves absent `Option` fields as

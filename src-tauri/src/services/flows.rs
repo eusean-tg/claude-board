@@ -355,12 +355,102 @@ pub fn stop_flow_run(
         }
         db::task_groups::finish(db, run.group_id, db::task_groups::STATUS_STOPPED)
             .map_err(String::from)?;
-        db::flows::set_run_status(db, run_id, "stopped").map_err(String::from)?;
+        finalize_run(db, run_id, "stopped")?;
     }
     let run = db::flows::get_run(db, run_id).ok_or("Flow run disappeared")?;
     use tauri::Emitter;
     app.emit("flow_run:updated", &run).ok();
     Ok(run)
+}
+
+fn newest_chars(value: &str, limit: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    chars[chars.len().saturating_sub(limit)..].iter().collect()
+}
+
+fn fold_run_memory(db: &DbPool, run_id: i64) -> Result<(), String> {
+    let header = format!(
+        "\n\n## Flow run {} — {}",
+        run_id,
+        chrono::Local::now().format("%Y-%m-%d %H:%M")
+    );
+    let nodes = db::flows::run_nodes(db, run_id);
+    let mut per_agent = std::collections::BTreeMap::<i64, Vec<String>>::new();
+    for node in nodes {
+        if let Some(task) = db::tasks::get_by_id(db, node.task_id) {
+            if let Some(summary) = task.context_summary.map(|value| value.trim().to_string()) {
+                if !summary.is_empty() {
+                    per_agent
+                        .entry(node.agent_id)
+                        .or_default()
+                        .push(format!("- {}: {}", task.title, summary));
+                }
+            }
+        }
+    }
+    for (agent_id, summaries) in per_agent {
+        let Some(agent) = db::flow_agents::get(db, agent_id) else {
+            continue;
+        };
+        let addition = format!("{}\n{}", header, summaries.join("\n"));
+        let memory = newest_chars(&format!("{}{}", agent.memory.trim_end(), addition), 4_000);
+        db::flow_agents::set_memory(db, agent_id, &memory).map_err(String::from)?;
+    }
+    Ok(())
+}
+
+fn cleanup_agent_worktrees(db: &DbPool, run_id: i64) {
+    let Some(run) = db::flows::get_run(db, run_id) else {
+        return;
+    };
+    let Some(project) = db::projects::get_by_id(db, run.project_id) else {
+        return;
+    };
+    for session in db::flows::agent_sessions_for_run(db, run_id) {
+        let Some(path) = session.worktree_path else {
+            continue;
+        };
+        if std::path::Path::new(&path).exists() {
+            let _ = crate::child_env::command("git")
+                .args(["worktree", "remove", "--force", &path])
+                .current_dir(&project.working_dir)
+                .output();
+        }
+    }
+    let _ = crate::child_env::command("git")
+        .args(["worktree", "prune"])
+        .current_dir(&project.working_dir)
+        .output();
+}
+
+pub fn finalize_run(db: &DbPool, run_id: i64, status: &str) -> Result<(), String> {
+    let run = db::flows::get_run(db, run_id).ok_or("Flow run not found")?;
+    if run.status != "active" {
+        return Ok(());
+    }
+    if status != "stopped" {
+        fold_run_memory(db, run_id)?;
+    }
+    cleanup_agent_worktrees(db, run_id);
+    db::flows::set_run_status(db, run_id, status).map_err(String::from)?;
+    if let Some(resource) = db::git_resources::for_group(db, run.group_id) {
+        db::git_resources::set_status(db, resource.id, status, None);
+    }
+    if let Some(app) = crate::app_handle() {
+        use tauri::Emitter;
+        if let Some(updated) = db::flows::get_run(db, run_id) {
+            app.emit("flow_run:updated", &updated).ok();
+        }
+    }
+    Ok(())
+}
+
+pub fn finalize_run_for_group(db: &DbPool, group_id: i64, status: &str) {
+    if let Some(run) = db::flows::run_for_group(db, group_id) {
+        if let Err(error) = finalize_run(db, run.id, status) {
+            log::error!("could not finalize flow run {}: {}", run.id, error);
+        }
+    }
 }
 
 /// Mark grouped backlog tasks whose dependency condition can no longer become
@@ -446,10 +536,8 @@ pub fn finish_skipped_group_if_terminal(db: &DbPool, group_id: i64) -> bool {
         .as_deref()
         == Some("skipped");
     if all_terminal && target_skipped {
-        if let Some(run) = db::flows::run_for_group(db, group_id) {
-            let _ = db::flows::set_run_status(db, run.id, "failed");
-        }
         let _ = db::task_groups::finish(db, group_id, db::task_groups::STATUS_FAILED);
+        finalize_run_for_group(db, group_id, "failed");
         return true;
     }
     false
@@ -705,5 +793,41 @@ mod tests {
         assert!(finish_skipped_group_if_terminal(&db, compiled.group_id));
         assert_eq!(flows::get_run(&db, compiled.run_id).unwrap().status, "failed");
         assert_eq!(db::task_groups::get(&db, compiled.group_id).unwrap().status, db::task_groups::STATUS_FAILED);
+    }
+
+    #[test]
+    fn finalization_folds_nonempty_summaries_once_and_caps_memory() {
+        let db = pool();
+        let owner = agent(&db, Some(1), "memory-owner");
+        let graph = FlowGraph {
+            nodes: vec![node("one", owner), node("two", owner)],
+            edges: vec![edge("one", "two", "on_success")],
+            viewport: serde_json::Value::Null,
+        };
+        let flow_id = flows::save(&db, None, &FlowInput {
+            project_id: 1,
+            name: "memory".into(),
+            description: String::new(),
+            graph,
+        }).unwrap();
+        let compiled = compile_run(&db, &flows::get(&db, flow_id).unwrap(), "flow/trunk", "main").unwrap();
+        let run_nodes = flows::run_nodes(&db, compiled.run_id);
+        db.lock().execute(
+            "UPDATE tasks SET context_summary=?2 WHERE id=?1",
+            params![run_nodes[0].task_id, format!("{} useful", "x".repeat(4100))],
+        ).unwrap();
+        db.lock().execute(
+            "UPDATE tasks SET context_summary='   ' WHERE id=?1",
+            params![run_nodes[1].task_id],
+        ).unwrap();
+
+        finalize_run(&db, compiled.run_id, "completed").unwrap();
+        let memory = flow_agents::get(&db, owner).unwrap().memory;
+        assert!(memory.chars().count() <= 4_000);
+        assert!(memory.ends_with("useful"));
+        assert!(!memory.contains("two:"));
+        let once = memory.clone();
+        finalize_run(&db, compiled.run_id, "completed").unwrap();
+        assert_eq!(flow_agents::get(&db, owner).unwrap().memory, once);
     }
 }
