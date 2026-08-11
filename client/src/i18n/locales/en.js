@@ -495,6 +495,15 @@ export default {
   'roles.globalRole': 'Shared across all projects',
   'roles.noRoles': 'No roles yet',
   'roles.addRole': 'Add Role',
+  'flowAgents.title': 'Flow agents',
+  'flowAgents.promote': 'Promote to Flow Agent',
+  'flowAgents.empty': 'No Flow agents yet',
+  'flowAgents.emptyDescription': 'Create an operator to reuse a persona, tools, and memory across tasks.',
+  'flowAgents.invalidMcp': 'Additional MCP servers must be a valid JSON object.',
+  'flowAgents.permissions': 'Permissions',
+  'flowAgents.skills': 'Skills',
+  'flowAgents.mcpServers': 'Additional MCP servers',
+  'flowAgents.memory': 'Persistent memory',
 
   // ─── CLAUDE.md Editor ───
   'claudeMd.title': 'CLAUDE.md',
@@ -1123,8 +1132,7 @@ export default {
   'home.agent.ask': 'Ask',
   'home.agent.askTitle': 'You asked',
   'home.agent.askHint': 'Ask {name} something.',
-  'home.agent.askHow':
-    'It is not pushed. The agent collects your question on its next cycle and replies here.',
+  'home.agent.askHow': 'It is not pushed. The agent collects your question on its next cycle and replies here.',
   'home.agent.askPlaceholder': 'e.g. why did preflight fail? Re-run and report back.',
   'home.agent.askShortcut': '⌘↵ to send',
   'home.agent.askSend': 'Ask',
@@ -1135,8 +1143,7 @@ export default {
   'home.send': 'Send reply',
   'home.replyPlaceholder': 'Reply… (Enter to send, Shift+Enter for a new line)',
   'home.replyReleases': 'The agent is waiting on this request right now — replying releases it.',
-  'home.replyStored':
-    'The agent is not connected. Your reply is stored and delivered when it checks back.',
+  'home.replyStored': 'The agent is not connected. Your reply is stored and delivered when it checks back.',
   'home.closedNote': 'This exchange is closed',
   'home.pickOne': 'Pick something to answer',
   'home.pickOneHint': 'Choose a question on the left to see it and reply.',
@@ -1196,8 +1203,7 @@ export default {
   'agents.form.source': 'Source',
   'agents.form.sourcePlaceholderFile': '~/.claude/logs/agent.log',
   'agents.form.sourcePlaceholderCommand': 'kubectl logs -f deploy/my-agent -n default',
-  'agents.form.helpFile':
-    'Followed with tail -F, so rotation is fine and the file need not exist yet.',
+  'agents.form.helpFile': 'Followed with tail -F, so rotation is fine and the file need not exist yet.',
   'agents.form.helpCommand':
     'Run directly, without a shell — no pipes or redirection. Use a wrapper script if you need them.',
   'agents.form.advanced': 'Status rules',
