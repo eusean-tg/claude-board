@@ -353,6 +353,44 @@ pub fn prune(db: &DbPool, id: i64, max_lines: i64) {
     }
 }
 
+/// Remembers which process is tailing this agent, so a crash can be cleaned up
+/// after. `None` clears it, which is what a watch that ended properly does.
+pub fn set_watch_pid(db: &DbPool, id: i64, pid: Option<i64>) {
+    let conn = db.lock();
+    if let Err(e) = conn.execute(
+        "UPDATE ext_agents SET watch_pid=?2 WHERE id=?1",
+        params![id, pid],
+    ) {
+        log::error!("ext_agents::set_watch_pid: {}", e);
+    }
+}
+
+/// Every agent that has a tail process recorded against it.
+///
+/// Read once at boot. A row here means the previous run did not get to clear it —
+/// it was killed, or it crashed — so the process it names may still be running with
+/// nothing left to write to.
+pub fn recorded_watch_pids(db: &DbPool) -> Vec<(i64, i64)> {
+    let conn = db.lock();
+    let mut stmt = match conn
+        .prepare("SELECT id, watch_pid FROM ext_agents WHERE watch_pid IS NOT NULL")
+    {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("ext_agents::recorded_watch_pids: {}", e);
+            return vec![];
+        }
+    };
+    let result = match stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) {
+        Ok(rows) => rows.flatten().collect(),
+        Err(e) => {
+            log::error!("ext_agents::recorded_watch_pids: {}", e);
+            vec![]
+        }
+    };
+    result
+}
+
 /// Flips agents left `working` by a crash or a force quit back to `idle`.
 ///
 /// Called once at boot, before any watcher starts. Without it the board opens

@@ -233,7 +233,11 @@ pub fn cleanup_all() {
     EVENT_CTX.active_tool_calls.lock().clear();
 }
 
-fn kill_process(pid: u32) {
+/// Ends a process by pid, whatever the platform.
+///
+/// `pub(crate)` because `services::agent_watch` reaps tails left by a previous run
+/// the same way; one cross-platform kill is better than two.
+pub(crate) fn kill_process(pid: u32) {
     #[cfg(target_os = "windows")]
     {
         if let Err(e) = std::process::Command::new("taskkill")

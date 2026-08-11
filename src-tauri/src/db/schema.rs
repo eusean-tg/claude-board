@@ -577,6 +577,11 @@ fn ext_agent_tables(conn: &Connection) {
             -- Retention, per agent: a firehose source must not grow the database
             -- without bound.
             max_lines INTEGER DEFAULT 5000,
+            -- The process this agent is currently being tailed by, so a crash or a
+            -- force quit can be cleaned up after at the next launch. Cleared when
+            -- the watch ends normally; a value here on boot means the last run did
+            -- not get to.
+            watch_pid INTEGER,
             created_at DATETIME DEFAULT (datetime('now','localtime')),
             updated_at DATETIME DEFAULT (datetime('now','localtime'))
         );
@@ -647,6 +652,7 @@ fn ext_agent_tables(conn: &Connection) {
     // does not exist yet would be a silent no-op on a fresh database.
     let added = [
         ("ext_agents", "action_pattern", "ALTER TABLE ext_agents ADD COLUMN action_pattern TEXT DEFAULT ''"),
+        ("ext_agents", "watch_pid", "ALTER TABLE ext_agents ADD COLUMN watch_pid INTEGER"),
         ("agent_requests", "kind", "ALTER TABLE agent_requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'question'"),
         ("agent_requests", "link", "ALTER TABLE agent_requests ADD COLUMN link TEXT DEFAULT ''"),
     ];

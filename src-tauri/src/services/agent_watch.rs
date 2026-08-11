@@ -367,9 +367,78 @@ fn raise_help_request(db: &DbPool, agent: &ExtAgent, line: &str) {
     }
 }
 
+/// The command line of a running process, as the system reports it.
+///
+/// `None` when the process is gone. Shelling out to `ps` rather than reading
+/// `/proc`, which macOS does not have.
+#[cfg(not(target_os = "windows"))]
+fn command_of(pid: i64) -> Option<String> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+/// Windows has no `ps` and reports command lines differently, so identity cannot be
+/// confirmed the same way. Reaping is skipped there rather than killing a pid on
+/// weaker evidence: an unverified kill is worse than a leaked tail.
+#[cfg(target_os = "windows")]
+fn command_of(_pid: i64) -> Option<String> {
+    None
+}
+
+/// Kills tails left behind by a previous run of this app.
+///
+/// `kill_on_drop` and the exit hook cover a clean shutdown, but neither runs if the
+/// process is killed outright or crashes — and a `tail -F` reparented to init never
+/// exits on its own, so every such exit leaks one process per agent, permanently.
+///
+/// The recorded pid alone is not enough to act on: pids are recycled, and killing
+/// whatever now holds one would be far worse than the leak. So a process is only
+/// killed when its command line is still exactly the argv this agent's watch would
+/// spawn. A mismatch — a recycled pid, an edited source, a path with spaces — means
+/// leaving it alone.
+fn reap_stale_watchers(db: &DbPool) {
+    for (agent_id, pid) in ext_agents::recorded_watch_pids(db) {
+        // Clear first: whatever happens below, this record is from a run that is
+        // over and must not be acted on twice.
+        ext_agents::set_watch_pid(db, agent_id, None);
+
+        let Some(agent) = ext_agents::get(db, agent_id) else {
+            continue;
+        };
+        let Ok(argv) = build_argv(&agent) else { continue };
+        let Some(running) = command_of(pid) else {
+            continue; // already gone
+        };
+        if running != argv.join(" ") {
+            log::warn!(
+                "agent_watch: pid {} is not our tail any more, leaving it ({})",
+                pid,
+                running
+            );
+            continue;
+        }
+        log::info!("agent_watch: reaping tail {} left by a previous run", pid);
+        crate::claude::runner::kill_process(pid as u32);
+    }
+}
+
 /// Starts watches for every enabled agent. Called once, at boot.
 pub fn start_all() {
     let db = db::get_db();
+    // Before anything else: the previous run's tails are still reading the same
+    // files, and starting new ones without clearing them doubles up every launch.
+    reap_stale_watchers(&db);
     // Anything left `working` died with the previous process; saying so is worse
     // than saying nothing, because "working" is the signal being looked for.
     ext_agents::clear_stale_working(&db);
@@ -486,6 +555,12 @@ async fn run_watch(agent_id: i64, generation: u64, mut stop_rx: watch::Receiver<
             }
         };
 
+        // Recorded before the first line is read, so a crash one millisecond later
+        // still leaves something to clean up at the next launch.
+        if let Some(pid) = child.id() {
+            ext_agents::set_watch_pid(&db, agent_id, Some(pid as i64));
+        }
+
         let run_started = Instant::now();
         let stopped = follow_child(&db, &agent, &mut child, &mut stop_rx).await;
 
@@ -493,6 +568,8 @@ async fn run_watch(agent_id: i64, generation: u64, mut stop_rx: watch::Receiver<
         // its own, so waiting first would hang here forever.
         let _ = child.start_kill();
         let _ = child.wait().await;
+        // This one is accounted for; only an unrecorded death needs cleaning up.
+        ext_agents::set_watch_pid(&db, agent_id, None);
 
         if stopped {
             break;
@@ -807,6 +884,41 @@ mod tests {
         a.done_pattern = "(?i)review complete".into();
         let p = Patterns::compile(&a);
         assert_eq!(p.classify("Review complete"), Some(DONE));
+    }
+
+    #[test]
+    fn a_recorded_pid_is_only_reaped_when_it_is_still_our_tail() {
+        // The identity check is the whole safety of reaping: pids get recycled, and
+        // killing whatever now holds one is far worse than leaking a tail.
+        let a = agent("file", "/tmp/x.log");
+        let expected = build_argv(&a).unwrap().join(" ");
+
+        // Exactly what we would have spawned: ours, and safe to kill.
+        assert_eq!(expected, "/usr/bin/tail -F -n 50 /tmp/x.log");
+        // Anything else is left alone, including a tail of a different file.
+        assert_ne!(expected, "/usr/bin/tail -F -n 50 /tmp/other.log");
+        assert_ne!(expected, "/usr/bin/vim");
+    }
+
+    #[test]
+    fn an_edited_source_no_longer_matches_its_old_tail() {
+        // An agent edited between runs would otherwise have its new argv compared
+        // against the old process and, on a match, kill something arbitrary.
+        let before = build_argv(&agent("file", "/tmp/before.log")).unwrap().join(" ");
+        let after = build_argv(&agent("file", "/tmp/after.log")).unwrap().join(" ");
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn command_of_reports_nothing_for_a_pid_that_does_not_exist() {
+        // Reaping treats "gone" and "not ours" the same way: do nothing.
+        assert!(command_of(999_999_999).is_none());
+    }
+
+    #[test]
+    fn command_of_can_see_this_very_process() {
+        let me = std::process::id() as i64;
+        assert!(command_of(me).is_some(), "should see its own command line");
     }
 
     #[test]
