@@ -1156,13 +1156,54 @@ pub fn approve_flow_plan(
             .ok_or("Proposal has no graph")?,
     )
     .map_err(|error| error.to_string())?;
-    let mut ids = HashMap::new();
-    for raw in proposal
+    let structural = crate::services::flows::validate_graph(&db, project_id, &graph);
+    let structural_errors: Vec<_> = structural
+        .errors
+        .into_iter()
+        .filter(|error| !error.contains("missing or inaccessible Flow agent -"))
+        .collect();
+    if !structural_errors.is_empty() {
+        return Err(structural_errors.join("\n"));
+    }
+    let raw_agents = proposal
         .get("agents")
         .and_then(|item| item.as_array())
         .cloned()
-        .unwrap_or_default()
-    {
+        .unwrap_or_default();
+    let existing_names: std::collections::HashSet<_> =
+        db::flow_agents::list_for_project(&db, project_id)
+            .into_iter()
+            .filter(|agent| agent.project_id == Some(project_id))
+            .map(|agent| agent.name.to_ascii_lowercase())
+            .collect();
+    let mut proposed_names = std::collections::HashSet::new();
+    for raw in &raw_agents {
+        if raw
+            .get("tempId")
+            .and_then(|item| item.as_i64())
+            .unwrap_or(0)
+            >= 0
+        {
+            continue;
+        }
+        let name = raw
+            .get("name")
+            .and_then(|item| item.as_str())
+            .unwrap_or("Flow agent");
+        let normalized = name.trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || existing_names.contains(&normalized)
+            || !proposed_names.insert(normalized)
+        {
+            return Err(format!(
+                "A project Flow agent named ‘{}’ already exists",
+                name.trim()
+            ));
+        }
+    }
+    let mut ids = HashMap::new();
+    let mut created_agent_ids = Vec::new();
+    for raw in raw_agents {
         let temp = raw
             .get("tempId")
             .and_then(|item| item.as_i64())
@@ -1175,7 +1216,7 @@ pub fn approve_flow_plan(
             .get("name")
             .and_then(|item| item.as_str())
             .unwrap_or("Flow agent");
-        let id = db::flow_agents::create(
+        let id = match db::flow_agents::create(
             &db,
             &db::flow_agents::FlowAgentInput {
                 project_id: Some(project_id),
@@ -1224,8 +1265,18 @@ pub fn approve_flow_plan(
                     .unwrap_or_else(|| serde_json::json!({})),
                 memory: String::new(),
             },
-        )
-        .map_err(String::from)?;
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                let conn = db.lock();
+                for id in &created_agent_ids {
+                    let _ =
+                        conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+                }
+                return Err(error.to_string());
+            }
+        };
+        created_agent_ids.push(id);
         ids.insert(temp, id);
     }
     for node in &mut graph.nodes {
@@ -1249,10 +1300,30 @@ pub fn approve_flow_plan(
     };
     let validation = crate::services::flows::validate_graph(&db, project_id, &input.graph);
     if !validation.is_valid() {
+        let conn = db.lock();
+        for id in &created_agent_ids {
+            let _ = conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+        }
         return Err(validation.errors.join("\n"));
     }
-    let id = db::flows::save(&db, None, &input).map_err(String::from)?;
-    let flow = db::flows::get(&db, id).ok_or("Saved flow disappeared")?;
+    let id = match db::flows::save(&db, None, &input) {
+        Ok(id) => id,
+        Err(error) => {
+            let conn = db.lock();
+            for id in &created_agent_ids {
+                let _ = conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+            }
+            return Err(error.to_string());
+        }
+    };
+    let Some(flow) = db::flows::get(&db, id) else {
+        let _ = db::flows::delete(&db, id);
+        let conn = db.lock();
+        for id in &created_agent_ids {
+            let _ = conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+        }
+        return Err("Saved flow disappeared".into());
+    };
     let run = if start_now {
         let project = pq::get_by_id(&db, project_id).ok_or("Project not found")?;
         let base = project.pr_base_branch.as_deref().unwrap_or("main");
@@ -1260,9 +1331,18 @@ pub fn approve_flow_plan(
             "trunk/flow/generated-{}",
             chrono::Utc::now().timestamp_millis()
         ));
-        Some(crate::services::flows::start_flow_run(
-            &db, &app, &flow, &trunk, base,
-        )?)
+        match crate::services::flows::start_flow_run(&db, &app, &flow, &trunk, base) {
+            Ok(run) => Some(run),
+            Err(error) => {
+                let _ = db::flows::delete(&db, id);
+                let conn = db.lock();
+                for id in &created_agent_ids {
+                    let _ =
+                        conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+                }
+                return Err(error);
+            }
+        }
     } else {
         None
     };

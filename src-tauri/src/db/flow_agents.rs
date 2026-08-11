@@ -229,6 +229,39 @@ pub fn update(db: &DbPool, id: i64, input: &FlowAgentInput) -> Result<(), AppErr
 }
 
 pub fn delete(db: &DbPool, id: i64) -> Result<(), AppError> {
+    let saved_reference = {
+        let conn = db.lock();
+        let mut statement = conn.prepare("SELECT name,graph FROM flows")?;
+        let rows: Vec<(String, String)> = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .flatten()
+            .collect();
+        rows.into_iter().find_map(|(name, raw)| {
+            serde_json::from_str::<super::flows::FlowGraph>(&raw)
+                .ok()
+                .filter(|graph| graph.nodes.iter().any(|node| node.agent_id == id))
+                .map(|_| name)
+        })
+    };
+    if let Some(flow_name) = saved_reference {
+        return Err(AppError::Validation(format!(
+            "Flow agent is still used by saved flow ‘{flow_name}’"
+        )));
+    }
+    let active_reference: i64 = db.lock().query_row(
+        "SELECT COUNT(*) FROM flow_run_nodes n
+         JOIN flow_runs r ON r.id=n.run_id
+         WHERE n.agent_id=?1 AND r.status='active'",
+        params![id],
+        |row| row.get(0),
+    )?;
+    if active_reference > 0 {
+        return Err(AppError::Validation(
+            "Flow agent is still used by an active flow run".into(),
+        ));
+    }
     let changed = db
         .lock()
         .execute("DELETE FROM flow_agents WHERE id=?1", params![id])?;
@@ -358,6 +391,78 @@ mod tests {
         delete(&db, id).unwrap();
 
         assert!(get(&db, id).is_none());
+    }
+
+    #[test]
+    fn saved_flows_and_active_runs_protect_an_agent() {
+        let db = pool();
+        project(&db, 1, "one");
+        let id = create(&db, &input(Some(1), "protected")).unwrap();
+        let graph = super::super::flows::FlowGraph {
+            nodes: vec![super::super::flows::FlowNode {
+                id: "one".into(),
+                kind: "work".into(),
+                agent_id: id,
+                title: "One".into(),
+                description: String::new(),
+                task_type: "feature".into(),
+                acceptance_criteria: String::new(),
+                model: String::new(),
+                thinking_effort: String::new(),
+                position: serde_json::json!({}),
+            }],
+            edges: vec![],
+            viewport: serde_json::Value::Null,
+        };
+        let flow_id = super::super::flows::save(
+            &db,
+            None,
+            &super::super::flows::FlowInput {
+                project_id: 1,
+                name: "uses agent".into(),
+                description: String::new(),
+                graph: graph.clone(),
+            },
+        )
+        .unwrap();
+        assert!(delete(&db, id)
+            .unwrap_err()
+            .to_string()
+            .contains("saved flow"));
+
+        super::super::flows::delete(&db, flow_id).unwrap();
+        let task_id = seed_task(&db, 1);
+        db.lock().execute(
+            "INSERT INTO task_groups(id,project_id,trunk_branch,base_branch,target_task_id,status) VALUES(9,1,'trunk','main',?1,'active')",
+            params![task_id],
+        ).unwrap();
+        let run_id = super::super::flows::create_run(&db, None, 1, 9, &graph).unwrap();
+        super::super::flows::add_run_node(&db, run_id, "one", task_id, id, "work").unwrap();
+        assert!(delete(&db, id)
+            .unwrap_err()
+            .to_string()
+            .contains("active flow run"));
+    }
+
+    #[test]
+    fn completed_run_history_survives_agent_deletion() {
+        let db = pool();
+        project(&db, 1, "one");
+        let id = create(&db, &input(Some(1), "historical")).unwrap();
+        let task_id = seed_task(&db, 1);
+        db.lock().execute(
+            "INSERT INTO task_groups(id,project_id,trunk_branch,base_branch,target_task_id,status) VALUES(8,1,'trunk','main',?1,'completed')",
+            params![task_id],
+        ).unwrap();
+        let graph = super::super::flows::FlowGraph::default();
+        let run_id = super::super::flows::create_run(&db, None, 1, 8, &graph).unwrap();
+        super::super::flows::add_run_node(&db, run_id, "one", task_id, id, "work").unwrap();
+        super::super::flows::set_run_status(&db, run_id, "completed").unwrap();
+
+        delete(&db, id).unwrap();
+
+        assert!(get(&db, id).is_none());
+        assert_eq!(super::super::flows::run_nodes(&db, run_id)[0].agent_id, id);
     }
 
     #[test]

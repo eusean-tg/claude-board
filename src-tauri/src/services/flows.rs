@@ -30,6 +30,35 @@ pub struct CompiledFlowRun {
     pub trunk_branch: String,
 }
 
+struct CompileCleanup<'a> {
+    db: &'a DbPool,
+    task_ids: Vec<i64>,
+    group_id: Option<i64>,
+    committed: bool,
+}
+
+impl Drop for CompileCleanup<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let conn = self.db.lock();
+        if let Some(group_id) = self.group_id {
+            let _ = conn.execute(
+                "DELETE FROM git_resources WHERE group_id=?1",
+                rusqlite::params![group_id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM task_groups WHERE id=?1",
+                rusqlite::params![group_id],
+            );
+        }
+        for task_id in &self.task_ids {
+            let _ = conn.execute("DELETE FROM tasks WHERE id=?1", rusqlite::params![task_id]);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewSubmission {
@@ -116,7 +145,7 @@ pub fn submit_review(
     app: &tauri::AppHandle,
     reviewer_task_id: i64,
     submission: &ReviewSubmission,
-    mcp_port: u16,
+    _mcp_port: u16,
 ) -> Result<ReviewOutcome, String> {
     review_node(db, reviewer_task_id)?;
     if let Some(saved) = db::flows::review_verdict(db, reviewer_task_id) {
@@ -166,9 +195,24 @@ pub fn submit_review(
                 db::tasks::pause_timer(db, reviewer_task_id);
                 blocker_id = Some(id);
             } else {
-                crate::commands::tasks::request_changes_inner(
-                    db, app, target_id, feedback, mcp_port,
-                )?;
+                // Queue the revision instead of spawning it from inside the live
+                // reviewer process. Besides respecting project concurrency, this
+                // is essential when both nodes use the same Flow agent: they share
+                // one worktree and must never overlap in it.
+                db::tasks::increment_revision_count(db, target_id);
+                let revision = db::tasks::get_by_id(db, target_id)
+                    .and_then(|task| task.revision_count)
+                    .unwrap_or(1);
+                db::tasks::add_revision(db, target_id, revision, feedback);
+                db::tasks::update_status(db, target_id, "backlog");
+                db::tasks::add_log(
+                    db,
+                    target_id,
+                    &format!("Reviewer requested revision #{revision}: {feedback}"),
+                    "system",
+                    None,
+                );
+                crate::claude::runner::emit_task_updated(db, app, target_id);
                 // The reviewer must run again after the revised parent completes.
                 db::tasks::update_status(db, reviewer_task_id, "backlog");
                 db::tasks::pause_timer(db, reviewer_task_id);
@@ -392,7 +436,12 @@ pub fn compile_run(
         .deliverable_sink
         .ok_or("Flow has no deliverable sink")?;
     let mut node_tasks = HashMap::new();
-    let mut task_ids = Vec::with_capacity(flow.graph.nodes.len());
+    let mut cleanup = CompileCleanup {
+        db,
+        task_ids: Vec::with_capacity(flow.graph.nodes.len()),
+        group_id: None,
+        committed: false,
+    };
 
     for node in &flow.graph.nodes {
         let agent = db::flow_agents::get(db, node.agent_id).ok_or("Flow agent not found")?;
@@ -425,7 +474,7 @@ pub fn compile_run(
         db::tasks::set_flow_agent(db, task_id, Some(node.agent_id));
         db::workspaces::set_task_workspace(db, task_id, &[], &[])?;
         node_tasks.insert(node.id.as_str(), task_id);
-        task_ids.push(task_id);
+        cleanup.task_ids.push(task_id);
     }
 
     for edge in &flow.graph.edges {
@@ -451,9 +500,10 @@ pub fn compile_run(
         trunk_branch,
         base_branch,
         target_task_id,
-        &task_ids,
+        &cleanup.task_ids,
     )
     .map_err(String::from)?;
+    cleanup.group_id = Some(group_id);
     let run_id = db::flows::create_run(db, Some(flow.id), flow.project_id, group_id, &flow.graph)
         .map_err(String::from)?;
 
@@ -482,13 +532,15 @@ pub fn compile_run(
         "active",
         None,
     );
-    Ok(CompiledFlowRun {
+    let result = CompiledFlowRun {
         run_id,
         group_id,
-        task_ids,
+        task_ids: cleanup.task_ids.clone(),
         target_task_id,
         trunk_branch: trunk_branch.into(),
-    })
+    };
+    cleanup.committed = true;
+    Ok(result)
 }
 
 pub fn start_flow_run(

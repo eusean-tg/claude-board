@@ -777,8 +777,7 @@ fn flow_tables(conn: &Connection) {
             kind TEXT NOT NULL,
             PRIMARY KEY(run_id, node_id),
             FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
-            FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
-            FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT
+            FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_flow_run_nodes_run ON flow_run_nodes(run_id);
 
@@ -790,7 +789,6 @@ fn flow_tables(conn: &Connection) {
             last_task_id INTEGER,
             PRIMARY KEY(run_id, agent_id),
             FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
-            FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT,
             FOREIGN KEY(last_task_id) REFERENCES tasks(id) ON DELETE SET NULL
         );
 
