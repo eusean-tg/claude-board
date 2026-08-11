@@ -3107,6 +3107,8 @@ fn start_inner(
         &task_attachments,
         &referenced_artifacts,
         role.as_ref(),
+        None,
+        &[],
         task.project_id,
         &parent_contexts,
         template.as_ref(),
