@@ -363,6 +363,98 @@ pub fn stop_flow_run(
     Ok(run)
 }
 
+/// Mark grouped backlog tasks whose dependency condition can no longer become
+/// true. Repeats because one skipped node can make another impossible.
+pub fn propagate_skips(db: &DbPool, group_id: i64) -> Vec<i64> {
+    let members = db::task_groups::members(db, group_id);
+    let member_set: HashSet<i64> = members.iter().copied().collect();
+    let mut skipped = Vec::new();
+    loop {
+        let mut changed = Vec::new();
+        for task_id in &members {
+            let Some(task) = db::tasks::get_by_id(db, *task_id) else {
+                continue;
+            };
+            if task.status.as_deref() != Some("backlog") {
+                continue;
+            }
+            let incoming: Vec<(String, String)> = {
+                let conn = db.lock();
+                let mut stmt = match conn.prepare(
+                    "SELECT COALESCE(d.condition_type,'always'), p.status
+                     FROM task_dependencies d JOIN tasks p ON p.id=d.depends_on_id
+                     WHERE d.task_id=?1",
+                ) {
+                    Ok(stmt) => stmt,
+                    Err(_) => continue,
+                };
+                stmt.query_map(rusqlite::params![task_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+            };
+            if incoming.is_empty() {
+                continue;
+            }
+            let impossible = incoming.iter().any(|(condition, status)| match status.as_str() {
+                "skipped" => true,
+                "done" => condition == "on_failure",
+                "failed" => matches!(condition.as_str(), "always" | "on_success"),
+                _ => false,
+            });
+            if impossible {
+                changed.push(*task_id);
+            }
+        }
+        if changed.is_empty() {
+            break;
+        }
+        for task_id in changed {
+            if member_set.contains(&task_id) {
+                db::tasks::update_status(db, task_id, "skipped");
+                db::tasks::add_log(
+                    db,
+                    task_id,
+                    "Skipped because its flow condition can no longer be satisfied.",
+                    "system",
+                    None,
+                );
+                skipped.push(task_id);
+            }
+        }
+    }
+    skipped
+}
+
+pub fn finish_skipped_group_if_terminal(db: &DbPool, group_id: i64) -> bool {
+    let Some(group) = db::task_groups::get(db, group_id) else {
+        return false;
+    };
+    let members = db::task_groups::members(db, group_id);
+    if members.is_empty() {
+        return false;
+    }
+    let all_terminal = members.iter().all(|task_id| {
+        db::tasks::get_by_id(db, *task_id)
+            .and_then(|task| task.status)
+            .map(|status| matches!(status.as_str(), "done" | "failed" | "skipped"))
+            .unwrap_or(false)
+    });
+    let target_skipped = db::tasks::get_by_id(db, group.target_task_id)
+        .and_then(|task| task.status)
+        .as_deref()
+        == Some("skipped");
+    if all_terminal && target_skipped {
+        if let Some(run) = db::flows::run_for_group(db, group_id) {
+            let _ = db::flows::set_run_status(db, run.id, "failed");
+        }
+        let _ = db::task_groups::finish(db, group_id, db::task_groups::STATUS_FAILED);
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,5 +632,78 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(condition, "on_failure");
+    }
+
+    #[test]
+    fn skip_propagation_reaches_a_fixpoint_without_skipping_the_live_path() {
+        let db = pool();
+        let owner = agent(&db, Some(1), "owner");
+        let graph = FlowGraph {
+            nodes: vec![
+                node("start", owner),
+                node("deliver", owner),
+                node("recover", owner),
+                node("cleanup", owner),
+            ],
+            edges: vec![
+                edge("start", "deliver", "on_success"),
+                edge("start", "recover", "on_failure"),
+                edge("recover", "cleanup", "on_success"),
+            ],
+            viewport: serde_json::Value::Null,
+        };
+        let flow_id = flows::save(
+            &db,
+            None,
+            &FlowInput {
+                project_id: 1,
+                name: "conditional".into(),
+                description: String::new(),
+                graph,
+            },
+        )
+        .unwrap();
+        let run = compile_run(&db, &flows::get(&db, flow_id).unwrap(), "flow/trunk", "main")
+            .unwrap();
+        let ids: std::collections::HashMap<_, _> = flows::run_nodes(&db, run.run_id)
+            .into_iter()
+            .map(|node| (node.node_id, node.task_id))
+            .collect();
+        db::tasks::update_status(&db, ids["start"], "done");
+
+        let skipped = propagate_skips(&db, run.group_id);
+
+        assert_eq!(skipped.len(), 2);
+        assert_eq!(db::tasks::get_by_id(&db, ids["recover"]).unwrap().status.as_deref(), Some("skipped"));
+        assert_eq!(db::tasks::get_by_id(&db, ids["cleanup"]).unwrap().status.as_deref(), Some("skipped"));
+        assert_eq!(db::tasks::get_by_id(&db, ids["deliver"]).unwrap().status.as_deref(), Some("backlog"));
+    }
+
+    #[test]
+    fn a_skipped_deliverable_closes_the_group_as_failed() {
+        let db = pool();
+        let owner = agent(&db, Some(1), "owner");
+        let graph = FlowGraph {
+            nodes: vec![node("start", owner), node("deliver", owner)],
+            edges: vec![edge("start", "deliver", "on_success")],
+            viewport: serde_json::Value::Null,
+        };
+        let flow_id = flows::save(&db, None, &FlowInput {
+            project_id: 1,
+            name: "failure".into(),
+            description: String::new(),
+            graph,
+        }).unwrap();
+        let compiled = compile_run(&db, &flows::get(&db, flow_id).unwrap(), "flow/trunk", "main").unwrap();
+        let ids: std::collections::HashMap<_, _> = flows::run_nodes(&db, compiled.run_id)
+            .into_iter()
+            .map(|node| (node.node_id, node.task_id))
+            .collect();
+        db::tasks::update_status(&db, ids["start"], "failed");
+        propagate_skips(&db, compiled.group_id);
+
+        assert!(finish_skipped_group_if_terminal(&db, compiled.group_id));
+        assert_eq!(flows::get_run(&db, compiled.run_id).unwrap().status, "failed");
+        assert_eq!(db::task_groups::get(&db, compiled.group_id).unwrap().status, db::task_groups::STATUS_FAILED);
     }
 }

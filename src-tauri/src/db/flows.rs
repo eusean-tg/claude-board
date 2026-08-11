@@ -252,6 +252,16 @@ pub fn get_run(db: &DbPool, id: i64) -> Option<FlowRun> {
         .ok()
 }
 
+pub fn run_for_group(db: &DbPool, group_id: i64) -> Option<FlowRun> {
+    db.lock()
+        .query_row(
+            "SELECT * FROM flow_runs WHERE group_id=?1",
+            params![group_id],
+            row_to_run,
+        )
+        .ok()
+}
+
 pub fn list_runs(db: &DbPool, project_id: i64) -> Vec<FlowRun> {
     let conn = db.lock();
     let mut stmt = match conn.prepare(

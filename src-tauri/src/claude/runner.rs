@@ -1162,7 +1162,12 @@ pub fn finish_group_if_complete(
     let all_done = members.iter().all(|id| {
         tasks::get_by_id(db, *id)
             .and_then(|t| t.status)
-            .map(|s| s == crate::claude::state_machine::TaskStatus::Done.as_str())
+            .map(|s| {
+                matches!(
+                    s.as_str(),
+                    "done" | "skipped"
+                )
+            })
             .unwrap_or(false)
     });
     if !all_done {
