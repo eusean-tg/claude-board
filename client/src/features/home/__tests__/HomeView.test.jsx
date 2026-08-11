@@ -378,6 +378,87 @@ describe('HomeView', () => {
     expect(screen.queryByPlaceholderText('home.agent.askPlaceholder')).toBeNull();
   });
 
+  const action = (over = {}) => ({
+    ...request({ id: 12, status: 'open' }),
+    requestKind: 'action',
+    link: 'https://git.kiyotaka.dev/x/-/merge_requests/24',
+    title: 'Ready for you to merge',
+    preview: '{"status":"draft_mr_created","url":"https://git.kiyotaka.dev/x/-/merge_requests/24"}',
+    who: 'canary-remediator',
+    waiting: false,
+    ...over,
+  });
+
+  it('shows a produced merge request as something ready for you', async () => {
+    listInbox.mockResolvedValue([action()]);
+
+    render(<HomeView />);
+
+    await waitFor(() => expect(screen.getByText('canary-remediator')).toBeTruthy());
+    // Its own label: this is not a question and not a broken agent.
+    expect(screen.getByText('home.kindAction')).toBeTruthy();
+  });
+
+  it('offers the merge request as a link, not a chat', async () => {
+    listInbox.mockResolvedValue([action()]);
+
+    render(<HomeView />);
+    await waitFor(() => expect(screen.getByText('home.kindAction')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.kindAction'));
+
+    const link = await waitFor(() => screen.getByText('home.action.open').closest('a'));
+    expect(link.getAttribute('href')).toBe('https://git.kiyotaka.dev/x/-/merge_requests/24');
+    expect(link.getAttribute('target')).toBe('_blank');
+    // Nothing to say back to a merge request.
+    expect(screen.queryByPlaceholderText('home.replyPlaceholder')).toBeNull();
+    // And the board does not claim to merge it for you.
+    expect(screen.getByText('home.action.doneHint')).toBeTruthy();
+  });
+
+  it('clears an action when you mark it handled', async () => {
+    listInbox.mockResolvedValue([action()]);
+    closeAgentRequest.mockResolvedValue();
+
+    render(<HomeView />);
+    await waitFor(() => expect(screen.getByText('home.kindAction')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.kindAction'));
+    await waitFor(() => expect(screen.getByText('home.action.done')).toBeTruthy());
+
+    fireEvent.click(screen.getByText('home.action.done'));
+
+    await waitFor(() => expect(closeAgentRequest).toHaveBeenCalledWith(12));
+    await waitFor(() => expect(listInbox).toHaveBeenCalledTimes(2));
+  });
+
+  it('copes with an action whose line carried no link', async () => {
+    listInbox.mockResolvedValue([action({ link: '' })]);
+
+    render(<HomeView />);
+    await waitFor(() => expect(screen.getByText('home.kindAction')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.kindAction'));
+
+    await waitFor(() => expect(screen.getByText('home.action.noLink')).toBeTruthy());
+    expect(screen.queryByText('home.action.open')).toBeNull();
+    // Still clearable, so it cannot get stuck in the inbox.
+    expect(screen.getByText('home.action.done')).toBeTruthy();
+  });
+
+  it('does not treat an action as the agent conversation', async () => {
+    // Both for the same agent: the Ask pane must offer a composer, not adopt the
+    // merge request as a thread to reply into.
+    listInbox.mockResolvedValue([agentItem({ agentId: 5 }), action({ agentId: 5 })]);
+
+    render(<HomeView />);
+    await waitFor(() => expect(screen.getByText('home.kindAgent')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.kindAgent'));
+    await waitFor(() => expect(screen.getByText('home.agent.ask')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.agent.ask'));
+
+    await waitFor(() =>
+      expect(screen.getByPlaceholderText('home.agent.askPlaceholder')).toBeTruthy()
+    );
+  });
+
   it('says the inbox is desktop-only in a browser', async () => {
     IS_TAURI = false;
     vi.resetModules();

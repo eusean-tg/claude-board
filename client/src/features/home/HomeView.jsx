@@ -8,6 +8,7 @@ import { useTranslation } from '../../i18n/I18nProvider';
 import { IS_TAURI, tauriListen } from '../../lib/tauriEvents';
 import BlockerPanel from '../board/BlockerPanel';
 import { statusMeta, timeAgo } from '../agents/agentStatus';
+import ActionPanel from './ActionPanel';
 import AgentDetail from './AgentDetail';
 import RequestChat from './RequestChat';
 
@@ -30,10 +31,13 @@ function rowTitle(item, t) {
   return item.title;
 }
 
-function kindLabel(kind) {
-  if (kind === 'blocker') return 'home.kindBlocker';
-  if (kind === 'agent') return 'home.kindAgent';
-  return 'home.kindRequest';
+/** An action is a request the agent handed over; there is nothing to reply to it. */
+const isAction = (item) => item.kind === 'request' && item.requestKind === 'action';
+
+function kindLabel(item) {
+  if (item.kind === 'blocker') return 'home.kindBlocker';
+  if (item.kind === 'agent') return 'home.kindAgent';
+  return isAction(item) ? 'home.kindAction' : 'home.kindRequest';
 }
 
 function InboxRow({ item, selected, onSelect }) {
@@ -84,7 +88,7 @@ function InboxRow({ item, selected, onSelect }) {
             </p>
           )}
           <div className="flex items-center gap-1.5 mt-1 text-[10px] text-surface-600">
-            <span>{t(kindLabel(item.kind))}</span>
+            <span>{t(kindLabel(item))}</span>
             {item.createdAt && <span>· {timeAgo(item.createdAt)}</span>}
           </div>
         </div>
@@ -152,6 +156,11 @@ export default function HomeView({ onOpenAgents }) {
     [items, selectedKey]
   );
 
+  // The console needs the whole agent row, which an inbox item does not carry.
+  // Fetched on selection rather than joined into every item: it is only needed for
+  // the one row being looked at.
+  const [selectedAgent, setSelectedAgent] = useState(null);
+
   useEffect(() => {
     if (selected?.kind !== 'agent' || !selected.agentId) {
       setSelectedAgent(null);
@@ -169,17 +178,14 @@ export default function HomeView({ onOpenAgents }) {
     };
   }, [selected?.kind, selected?.agentId]);
 
-  // The console needs the whole agent row, which an inbox item does not carry.
-  // Fetched on selection rather than joined into every item: it is only needed for
-  // the one row being looked at.
-  const [selectedAgent, setSelectedAgent] = useState(null);
-
   // The live thread with an agent, if one exists. Read from the items already
   // loaded rather than fetched: list_inbox returns every non-closed request, so a
   // thread waiting on the agent is already here even though it is not in the count.
   const threadFor = useCallback(
     (agentId) =>
-      agentId ? items.find((i) => i.kind === 'request' && i.agentId === agentId) || null : null,
+      agentId
+        ? items.find((i) => i.kind === 'request' && !isAction(i) && i.agentId === agentId) || null
+        : null,
     [items]
   );
 
@@ -271,6 +277,8 @@ export default function HomeView({ onOpenAgents }) {
                   description={t('home.pickOneHint')}
                 />
               </div>
+            ) : isAction(selected) ? (
+              <ActionPanel item={selected} onChanged={load} />
             ) : selected.kind === 'request' ? (
               <RequestChat item={selected} onChanged={load} />
             ) : selected.kind === 'agent' ? (

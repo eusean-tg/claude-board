@@ -24,6 +24,11 @@ pub const STATUS_CLOSED: &str = "closed";
 pub const ROLE_AGENT: &str = "agent";
 pub const ROLE_USER: &str = "user";
 
+/// Expects a reply.
+pub const KIND_QUESTION: &str = "question";
+/// Expects the user to go and do something; there is nothing to answer.
+pub const KIND_ACTION: &str = "action";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRequest {
@@ -31,6 +36,10 @@ pub struct AgentRequest {
     pub agent_id: Option<i64>,
     pub agent_name: String,
     pub title: String,
+    /// `question` or `action`.
+    pub kind: String,
+    /// Where the thing to act on lives. Empty for a question.
+    pub link: String,
     pub status: String,
     pub last_activity_at: Option<String>,
     pub created_at: Option<String>,
@@ -55,6 +64,10 @@ fn row_to(row: &Row) -> rusqlite::Result<AgentRequest> {
         agent_id: row.get("agent_id")?,
         agent_name: row.get("agent_name")?,
         title: row.get("title")?,
+        kind: row
+            .get::<_, Option<String>>("kind")?
+            .unwrap_or_else(|| KIND_QUESTION.into()),
+        link: row.get::<_, Option<String>>("link")?.unwrap_or_default(),
         status: row.get("status")?,
         last_activity_at: row.get("last_activity_at")?,
         created_at: row.get("created_at")?,
@@ -134,6 +147,55 @@ fn open_with_role(
     )?;
     tx.commit()?;
     Ok(id)
+}
+
+/// Records something the agent produced for the user to go and deal with.
+///
+/// An action rather than a question: there is nothing to reply to a merge request,
+/// so the inbox offers a link and a way to mark it handled instead of a chat.
+///
+/// Returns `None` when this link is already sitting in the inbox. The agent that
+/// made the merge request will mention it again on later cycles, and one row per
+/// mention would bury the ones the user has not dealt with.
+pub fn open_action(
+    db: &DbPool,
+    agent_id: Option<i64>,
+    agent_name: &str,
+    title: &str,
+    body: &str,
+    link: &str,
+) -> Result<Option<i64>, AppError> {
+    let link = link.trim();
+    if !link.is_empty() && live_action_for_link(db, link).is_some() {
+        return Ok(None);
+    }
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO agent_requests (agent_id, agent_name, title, kind, link, status)
+         VALUES (?1, ?2, ?3, 'action', ?4, 'open')",
+        params![agent_id, agent_name.trim(), title.trim(), link],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO agent_request_messages (request_id, role, body) VALUES (?1, 'agent', ?2)",
+        params![id, body.trim()],
+    )?;
+    tx.commit()?;
+    Ok(Some(id))
+}
+
+/// An unfinished action already pointing at this link, if there is one.
+pub fn live_action_for_link(db: &DbPool, link: &str) -> Option<AgentRequest> {
+    let conn = db.lock();
+    conn.query_row(
+        "SELECT * FROM agent_requests
+          WHERE kind='action' AND link=?1 AND status != 'closed'
+          ORDER BY id DESC LIMIT 1",
+        params![link.trim()],
+        row_to,
+    )
+    .ok()
 }
 
 /// Threads where the user spoke last, for an agent coming to collect its messages.

@@ -36,6 +36,9 @@ pub struct ExtAgent {
     pub error_pattern: String,
     pub help_pattern: String,
     pub done_pattern: String,
+    /// Matches a line announcing something the user must act on. Unlike the
+    /// others it does not change `status`.
+    pub action_pattern: String,
     pub status: String,
     pub last_line: String,
     pub last_seen_at: Option<String>,
@@ -77,6 +80,8 @@ pub struct AgentInput {
     #[serde(default)]
     pub done_pattern: Option<String>,
     #[serde(default)]
+    pub action_pattern: Option<String>,
+    #[serde(default)]
     pub max_lines: Option<i64>,
 }
 
@@ -105,6 +110,9 @@ fn row_to(row: &Row) -> rusqlite::Result<ExtAgent> {
             .unwrap_or_default(),
         done_pattern: row
             .get::<_, Option<String>>("done_pattern")?
+            .unwrap_or_default(),
+        action_pattern: row
+            .get::<_, Option<String>>("action_pattern")?
             .unwrap_or_default(),
         status: row
             .get::<_, Option<String>>("status")?
@@ -177,8 +185,9 @@ pub fn create(db: &DbPool, input: &AgentInput) -> Result<i64, AppError> {
     conn.execute(
         "INSERT INTO ext_agents
             (name, avatar_variant, avatar_seed, source_kind, source, idle_after_secs,
-             working_pattern, error_pattern, help_pattern, done_pattern, max_lines)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+             working_pattern, error_pattern, help_pattern, done_pattern, action_pattern,
+             max_lines)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
             input.name.trim(),
             input.avatar_variant.as_deref().unwrap_or("beam"),
@@ -190,6 +199,7 @@ pub fn create(db: &DbPool, input: &AgentInput) -> Result<i64, AppError> {
             input.error_pattern.as_deref().unwrap_or(""),
             input.help_pattern.as_deref().unwrap_or(""),
             input.done_pattern.as_deref().unwrap_or(""),
+            input.action_pattern.as_deref().unwrap_or(""),
             input.max_lines.unwrap_or(5000),
         ],
     )?;
@@ -202,7 +212,7 @@ pub fn update(db: &DbPool, id: i64, input: &AgentInput) -> Result<(), AppError> 
         "UPDATE ext_agents SET
             name=?2, avatar_variant=?3, avatar_seed=?4, source_kind=?5, source=?6,
             idle_after_secs=?7, working_pattern=?8, error_pattern=?9,
-            help_pattern=?10, done_pattern=?11, max_lines=?12,
+            help_pattern=?10, done_pattern=?11, action_pattern=?12, max_lines=?13,
             updated_at=datetime('now','localtime')
          WHERE id=?1",
         params![
@@ -217,6 +227,7 @@ pub fn update(db: &DbPool, id: i64, input: &AgentInput) -> Result<(), AppError> 
             input.error_pattern.as_deref().unwrap_or(""),
             input.help_pattern.as_deref().unwrap_or(""),
             input.done_pattern.as_deref().unwrap_or(""),
+            input.action_pattern.as_deref().unwrap_or(""),
             input.max_lines.unwrap_or(5000),
         ],
     )?;
@@ -390,6 +401,7 @@ mod tests {
             error_pattern: None,
             help_pattern: None,
             done_pattern: None,
+            action_pattern: None,
             max_lines: None,
         }
     }

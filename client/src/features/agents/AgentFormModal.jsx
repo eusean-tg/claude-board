@@ -23,6 +23,23 @@ const PRESETS = [
       errorPattern: '(?i)error|crashloop|rollback|panic',
       helpPattern: '(?i)needs? (your )?(input|approval|help)|awaiting (input|approval)',
       donePattern: '',
+      actionPattern: '',
+    },
+  },
+  {
+    key: 'remediator',
+    labelKey: 'agents.preset.remediator',
+    values: {
+      sourceKind: 'command',
+      source: '/usr/bin/tail -F -q -n 20 ~/repo/.state/launchd.out.log ~/repo/.state/launchd.err.log',
+      // Heartbeats are excluded on purpose: a cycle ticking over is not work, and
+      // counting it as such leaves the agent permanently orange.
+      workingPattern:
+        '"status":"(investigation_started|codex_started|codex_completed|tests_started|tests_completed|publication_started|remediation_completed)"',
+      errorPattern: '"status":"[a-z_]*(fail|error)',
+      helpPattern: '"status":"(security_blocked|publication_blocked)"',
+      donePattern: '"status":"(cycle_ok|perf_cycle_ok|poll_ok)"',
+      actionPattern: '"status":"draft_mr_created"',
     },
   },
   {
@@ -35,6 +52,7 @@ const PRESETS = [
       errorPattern: '(?i)error|failed|traceback',
       helpPattern: '(?i)needs? (your )?(input|decision)',
       donePattern: '(?i)review complete|done',
+      actionPattern: '',
     },
   },
   {
@@ -47,6 +65,7 @@ const PRESETS = [
       errorPattern: '(?i)error|exception',
       helpPattern: '(?i)needs? (your )?input',
       donePattern: '',
+      actionPattern: '',
     },
   },
 ];
@@ -62,6 +81,7 @@ const BLANK = {
   errorPattern: '',
   helpPattern: '',
   donePattern: '',
+  actionPattern: '',
 };
 
 /**
@@ -87,6 +107,7 @@ export default function AgentFormModal({ agent, onClose, onSubmit }) {
           errorPattern: agent.errorPattern || '',
           helpPattern: agent.helpPattern || '',
           donePattern: agent.donePattern || '',
+          actionPattern: agent.actionPattern || '',
         }
       : { ...BLANK, avatarSeed: `${Date.now()}` }
   );
@@ -277,6 +298,7 @@ export default function AgentFormModal({ agent, onClose, onSubmit }) {
             </div>
 
             {[
+              { key: 'actionPattern', labelKey: 'agents.form.actionPattern', hintKey: 'agents.form.actionPatternHint' },
               { key: 'helpPattern', labelKey: 'agents.form.helpPattern', hintKey: 'agents.form.helpPatternHint' },
               { key: 'errorPattern', labelKey: 'agents.form.errorPattern', hintKey: 'agents.form.errorPatternHint' },
               { key: 'donePattern', labelKey: 'agents.form.donePattern', hintKey: 'agents.form.donePatternHint' },

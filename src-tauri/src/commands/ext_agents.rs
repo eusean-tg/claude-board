@@ -34,6 +34,7 @@ fn validate(input: &AgentInput) -> Result<(), String> {
     agent_watch::validate_pattern("Error pattern", &input.error_pattern)?;
     agent_watch::validate_pattern("Needs-help pattern", &input.help_pattern)?;
     agent_watch::validate_pattern("Done pattern", &input.done_pattern)?;
+    agent_watch::validate_pattern("Action pattern", &input.action_pattern)?;
     Ok(())
 }
 

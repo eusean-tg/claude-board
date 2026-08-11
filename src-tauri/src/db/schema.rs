@@ -564,6 +564,11 @@ fn ext_agent_tables(conn: &Connection) {
             error_pattern TEXT DEFAULT '',
             help_pattern TEXT DEFAULT '',
             done_pattern TEXT DEFAULT '',
+            -- A line saying the agent produced something for the user to act on —
+            -- a merge request, a report. Unlike the patterns above it does not
+            -- change the agent's status: producing an MR is not a state an agent
+            -- is in, it keeps working. It raises an item in the inbox instead.
+            action_pattern TEXT DEFAULT '',
             -- Unconstrained, like tasks.status: the legal values live in
             -- services/agent_watch.rs, and a new one should not need a migration.
             status TEXT DEFAULT 'offline',
@@ -603,6 +608,14 @@ fn ext_agent_tables(conn: &Connection) {
             -- Free text so an unregistered caller still has a name to show.
             agent_name TEXT NOT NULL DEFAULT 'agent',
             title TEXT NOT NULL DEFAULT '',
+            -- 'question' expects a reply; 'action' expects the user to go and do
+            -- something. Both wait on the user, which is why they share a table,
+            -- but only one of them has an answer.
+            kind TEXT NOT NULL DEFAULT 'question'
+                CHECK(kind IN ('question','action')),
+            -- Where the thing to act on lives. Doubles as the identity of an
+            -- action: the same merge request must not be raised twice.
+            link TEXT DEFAULT '',
             -- open: waiting on the user. answered: the user has replied.
             -- closed: the agent is done with it, either way.
             status TEXT NOT NULL DEFAULT 'open'
@@ -628,9 +641,30 @@ fn ext_agent_tables(conn: &Connection) {
     )
     .expect("Failed to create ext agent tables");
 
+    // Columns added after these tables first shipped. Guarded the same way the
+    // main migration list is, and kept here rather than there because that list
+    // runs before this function creates the tables — an ALTER against a table that
+    // does not exist yet would be a silent no-op on a fresh database.
+    let added = [
+        ("ext_agents", "action_pattern", "ALTER TABLE ext_agents ADD COLUMN action_pattern TEXT DEFAULT ''"),
+        ("agent_requests", "kind", "ALTER TABLE agent_requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'question'"),
+        ("agent_requests", "link", "ALTER TABLE agent_requests ADD COLUMN link TEXT DEFAULT ''"),
+    ];
+    for (table, column, sql) in added {
+        if !col_exists(conn, table, column) {
+            if let Err(e) = conn.execute_batch(sql) {
+                log::error!("adding {table}.{column}: {e}");
+            }
+        }
+    }
+
     let indexes = [
         "CREATE INDEX IF NOT EXISTS idx_ext_agent_logs_agent
             ON ext_agent_logs(agent_id, id)",
+        // Actions are looked up by link to keep the same merge request from being
+        // raised on every cycle that mentions it.
+        "CREATE INDEX IF NOT EXISTS idx_agent_requests_link
+            ON agent_requests(link) WHERE link != ''",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_ext_agents_name ON ext_agents(name)",
         // The inbox reads open requests newest-first on every render and on every
         // change event, so it gets its own partial index.

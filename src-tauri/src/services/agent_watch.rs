@@ -101,6 +101,7 @@ struct Patterns {
     error: Option<Regex>,
     help: Option<Regex>,
     done: Option<Regex>,
+    action: Option<Regex>,
 }
 
 impl Patterns {
@@ -110,7 +111,17 @@ impl Patterns {
             error: compile_opt(&agent.error_pattern),
             help: compile_opt(&agent.help_pattern),
             done: compile_opt(&agent.done_pattern),
+            action: compile_opt(&agent.action_pattern),
         }
+    }
+
+    /// Whether this line announces something the user has to go and do.
+    ///
+    /// Asked separately from [`classify`], and not part of that decision, because
+    /// producing a merge request is not a state an agent is in — it keeps working
+    /// afterwards. The line is both, and both things should happen.
+    fn is_action(&self, line: &str) -> bool {
+        matches(&self.action, line)
     }
 
     /// What a line says about the agent, if anything.
@@ -160,6 +171,22 @@ fn compile_opt(pattern: &str) -> Option<Regex> {
 
 fn matches(re: &Option<Regex>, line: &str) -> bool {
     re.as_ref().map(|r| r.is_match(line)).unwrap_or(false)
+}
+
+/// The first URL in a line, if it has one.
+///
+/// Agents announce what they produced by logging its address — a merge request, a
+/// report — so this is what turns "something happened" into something the user can
+/// click. Trailing punctuation is trimmed because the URL is usually inside JSON
+/// or a sentence, and `"…/24"` would otherwise carry the closing quote.
+fn first_url(line: &str) -> Option<String> {
+    static URL: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r#"https?://[^\s"'<>\\]+"#).unwrap());
+    URL.find(line).map(|m| {
+        m.as_str()
+            .trim_end_matches(|c| matches!(c, '.' | ',' | ')' | ']' | '}' | ';' | ':'))
+            .to_string()
+    })
 }
 
 /// Validates a source the way the watcher will read it, without spawning it.
@@ -274,6 +301,35 @@ fn publish_status(db: &DbPool, agent_id: i64, from: &str, to: &str, note: &str) 
     // steady stream of pointless queries.
     if needs_user(from) != needs_user(to) {
         emit("inbox:changed", json!({ "agentId": agent_id }));
+    }
+}
+
+/// Puts something the agent produced into the inbox as an action.
+///
+/// An action, not a question: there is nothing to say back to a merge request. The
+/// user opens it, deals with it, and marks it done. Deduplicated by link inside
+/// `open_action`, because an agent mentions what it made on later cycles too.
+fn raise_action(db: &DbPool, agent: &ExtAgent, line: &str) {
+    let link = first_url(line).unwrap_or_default();
+    let title = if link.is_empty() {
+        "Produced something for you".to_string()
+    } else {
+        "Ready for you to merge".to_string()
+    };
+    match agent_requests::open_action(db, Some(agent.id), &agent.name, &title, line, &link) {
+        // None means this exact link is already waiting; nothing to announce.
+        Ok(None) => {}
+        Ok(Some(request_id)) => {
+            emit("inbox:changed", json!({ "requestId": request_id }));
+            if let Some(app) = crate::app_handle() {
+                crate::services::notification::notify_agent_needs_help(
+                    &app,
+                    &agent.name,
+                    if link.is_empty() { line } else { &link },
+                );
+            }
+        }
+        Err(e) => log::error!("agent_watch: could not raise action: {}", e),
     }
 }
 
@@ -538,6 +594,14 @@ async fn follow_child(
                             flush_at = None;
                         }
 
+                        // Checked before the status rules and independently of
+                        // them: the same line both announces a merge request and
+                        // shows the agent is working, and a status that did not
+                        // change must not swallow the action.
+                        if patterns.is_action(&line) {
+                            raise_action(db, agent, &line);
+                        }
+
                         if let Some(next) = patterns.classify(&line) {
                             if next != status {
                                 publish_status(db, agent.id, &status, next, "");
@@ -651,6 +715,7 @@ mod tests {
             error_pattern: String::new(),
             help_pattern: String::new(),
             done_pattern: String::new(),
+            action_pattern: String::new(),
             status: OFFLINE.into(),
             last_line: String::new(),
             last_seen_at: None,
@@ -742,6 +807,48 @@ mod tests {
         a.done_pattern = "(?i)review complete".into();
         let p = Patterns::compile(&a);
         assert_eq!(p.classify("Review complete"), Some(DONE));
+    }
+
+    #[test]
+    fn an_action_line_is_recognised_without_changing_the_status() {
+        let mut a = agent("file", "/tmp/x");
+        a.action_pattern = r#""status":"draft_mr_created""#.into();
+        let p = Patterns::compile(&a);
+        let line = r#"{"repository":"kscript-alerts-canary","status":"draft_mr_created","url":"https://git.kiyotaka.dev/x/-/merge_requests/24"}"#;
+
+        assert!(p.is_action(line));
+        // Producing a merge request is not a state the agent is in — it carries on
+        // working — so the same line still reads as work.
+        assert_eq!(p.classify(line), Some(WORKING));
+    }
+
+    #[test]
+    fn the_link_is_lifted_out_of_the_line() {
+        let line = r#"{"status":"draft_mr_created","url":"https://git.kiyotaka.dev/home/kiyotaka/js-backend/kscript-alerts-canary/-/merge_requests/24"}"#;
+        assert_eq!(
+            first_url(line).as_deref(),
+            Some("https://git.kiyotaka.dev/home/kiyotaka/js-backend/kscript-alerts-canary/-/merge_requests/24")
+        );
+    }
+
+    #[test]
+    fn trailing_punctuation_is_not_part_of_the_link() {
+        // The URL is usually inside JSON or a sentence.
+        assert_eq!(
+            first_url("opened https://example.com/mr/7.").as_deref(),
+            Some("https://example.com/mr/7")
+        );
+        assert_eq!(
+            first_url("see (https://example.com/mr/7)").as_deref(),
+            Some("https://example.com/mr/7")
+        );
+        assert_eq!(first_url("no link here"), None);
+    }
+
+    #[test]
+    fn an_agent_with_no_action_pattern_never_raises_one() {
+        let p = Patterns::compile(&agent("file", "/tmp/x"));
+        assert!(!p.is_action(r#"{"status":"draft_mr_created"}"#));
     }
 
     #[test]

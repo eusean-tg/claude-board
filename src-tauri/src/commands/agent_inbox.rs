@@ -53,6 +53,10 @@ pub struct InboxItem {
     pub preview: String,
     /// `open` while it needs the user; `answered` once they have replied.
     pub status: String,
+    /// Request-only: `question` (reply to it) or `action` (go and do it).
+    pub request_kind: Option<String>,
+    /// Where to go for an action. Empty otherwise.
+    pub link: Option<String>,
     /// Whether something is parked on this answer at this moment, so the UI can
     /// say that replying unblocks work now rather than being read later.
     pub waiting: bool,
@@ -134,6 +138,8 @@ fn collect() -> Vec<InboxItem> {
             preview: b.question.clone(),
             status: b.status.clone(),
             waiting: crate::services::blockers::is_waiting_on(b.id),
+            request_kind: None,
+            link: None,
             created_at: b.created_at.clone(),
             last_activity_at: b.created_at.clone(),
             task_id: Some(b.task_id),
@@ -167,7 +173,9 @@ fn collect() -> Vec<InboxItem> {
     let mut asked: HashSet<i64> = HashSet::new();
 
     for req in agent_requests::list(&db, false) {
-        if req.status == agent_requests::STATUS_OPEN {
+        // Only questions. An action is something the agent handed over and moved
+        // on from — it says nothing about whether the agent itself is healthy.
+        if req.status == agent_requests::STATUS_OPEN && req.kind == agent_requests::KIND_QUESTION {
             if let Some(agent_id) = req.agent_id {
                 asked.insert(agent_id);
             }
@@ -190,6 +198,8 @@ fn collect() -> Vec<InboxItem> {
             preview,
             status: req.status.clone(),
             waiting: inbox_service::is_waiting_on(req.id),
+            request_kind: Some(req.kind.clone()),
+            link: Some(req.link.clone()),
             created_at: req.created_at.clone(),
             last_activity_at: req.last_activity_at.clone(),
             task_id: None,
@@ -226,6 +236,8 @@ fn collect() -> Vec<InboxItem> {
             status: agent_requests::STATUS_OPEN.into(),
             // Nothing is parked on an answer, because there is no question.
             waiting: false,
+            request_kind: None,
+            link: None,
             // Sorted by when it went wrong, which is the only time that matters here.
             created_at: agent.last_seen_at.clone(),
             last_activity_at: agent.last_seen_at.clone(),
@@ -392,7 +404,10 @@ mod tests {
     fn agent_items(db: &db::DbPool) -> Vec<String> {
         let asked: HashSet<i64> = agent_requests::list(db, false)
             .into_iter()
-            .filter(|r| r.status == agent_requests::STATUS_OPEN)
+            .filter(|r| {
+                r.status == agent_requests::STATUS_OPEN
+                    && r.kind == agent_requests::KIND_QUESTION
+            })
             .filter_map(|r| r.agent_id)
             .collect();
         ext_agents::list(db)
@@ -497,6 +512,81 @@ mod tests {
         let db = pool();
         // The agent spoke last, so there is nothing for it to collect.
         agent_requests::open(&db, None, "canary", "Needs input", "which fix?").unwrap();
+        assert!(agent_requests::pending_for_agent(&db, "canary").is_empty());
+    }
+
+    #[test]
+    fn the_same_merge_request_is_raised_once_however_often_it_is_mentioned() {
+        let db = pool();
+        let id = add_agent(&db, "canary", agent_watch::DONE, true);
+        let link = "https://git.kiyotaka.dev/x/-/merge_requests/24";
+
+        let first =
+            agent_requests::open_action(&db, Some(id), "canary", "Ready", "line", link).unwrap();
+        assert!(first.is_some());
+
+        // Later cycles mention it again; one row per mention would bury the ones
+        // still unhandled.
+        let again =
+            agent_requests::open_action(&db, Some(id), "canary", "Ready", "line", link).unwrap();
+        assert!(again.is_none());
+
+        // A different merge request is a different thing to do.
+        let other = agent_requests::open_action(
+            &db,
+            Some(id),
+            "canary",
+            "Ready",
+            "line",
+            "https://git.kiyotaka.dev/x/-/merge_requests/25",
+        )
+        .unwrap();
+        assert!(other.is_some());
+        assert_eq!(agent_requests::open_count(&db), 2);
+    }
+
+    #[test]
+    fn a_handled_merge_request_can_be_raised_again_if_it_comes_back() {
+        let db = pool();
+        let link = "https://git.kiyotaka.dev/x/-/merge_requests/24";
+        let id = agent_requests::open_action(&db, None, "canary", "Ready", "line", link)
+            .unwrap()
+            .unwrap();
+
+        agent_requests::close(&db, id).unwrap();
+
+        // Dedup is against unfinished actions only: once the user has dealt with
+        // one, a fresh mention is a fresh thing to look at.
+        assert!(agent_requests::open_action(&db, None, "canary", "Ready", "line", link)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn an_action_does_not_hide_that_its_agent_is_broken() {
+        let db = pool();
+        let id = add_agent(&db, "canary", agent_watch::ERROR, true);
+        agent_requests::open_action(
+            &db,
+            Some(id),
+            "canary",
+            "Ready",
+            "line",
+            "https://example.com/mr/1",
+        )
+        .unwrap();
+
+        // An action is work the agent handed over and moved on from; it says
+        // nothing about whether the agent itself is healthy.
+        assert_eq!(agent_items(&db), vec!["canary"]);
+    }
+
+    #[test]
+    fn an_action_is_not_something_the_agent_collects() {
+        let db = pool();
+        agent_requests::open_action(&db, None, "canary", "Ready", "line", "https://example.com/1")
+            .unwrap();
+        // The agent produced it; handing it back would be a loop.
         assert!(agent_requests::pending_for_agent(&db, "canary").is_empty());
     }
 

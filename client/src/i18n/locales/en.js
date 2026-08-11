@@ -1108,6 +1108,15 @@ export default {
   'home.kindBlocker': 'Task question',
   'home.kindRequest': 'Agent request',
   'home.kindAgent': 'Agent state',
+  'home.kindAction': 'Ready for you',
+  'home.action.produced': 'produced something for you',
+  'home.action.open': 'Open merge request',
+  'home.action.noLink': 'The agent did not include a link.',
+  'home.action.triage':
+    'Check it against any sibling MRs before merging — auto-remediations sometimes re-fix what another one already fixed.',
+  'home.action.doneHint': 'Clears it from here. Nothing is merged for you.',
+  'home.action.done': 'Mark handled',
+  'home.action.marking': 'Clearing…',
   'home.agentNote':
     'This agent has not asked anything — it is just not working. It clears from here on its own once it recovers.',
   'home.agent.logs': 'Logs',
@@ -1195,6 +1204,9 @@ export default {
   'agents.form.idleAfter': 'Idle after (seconds)',
   'agents.form.idleHelp': 'Quiet for this long and a working agent is shown as idle.',
   'agents.form.regexPlaceholder': 'regular expression, e.g. (?i)error',
+  'agents.form.actionPattern': 'Ready for you when a line matches',
+  'agents.form.actionPatternHint':
+    'For output announcing something you must act on, like a merge request. Puts it on Home with a link, without changing the agent’s status — it keeps working.',
   'agents.form.helpPattern': 'Needs you when a line matches',
   'agents.form.helpPatternHint': 'Turns the agent red and opens a question on your Home page.',
   'agents.form.errorPattern': 'Error when a line matches',
@@ -1209,6 +1221,7 @@ export default {
   'agents.form.save': 'Save',
   'agents.form.saving': 'Saving…',
   'agents.preset.kubectl': 'Kubernetes deployment',
+  'agents.preset.remediator': 'Auto-remediator',
   'agents.preset.launchd': 'Scheduled job log',
   'agents.preset.logfile': 'Plain log file',
 };
