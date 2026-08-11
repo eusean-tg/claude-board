@@ -347,12 +347,16 @@ pub fn prune(db: &DbPool, id: i64, max_lines: i64) {
 /// Called once at boot, before any watcher starts. Without it the board opens
 /// claiming work is in progress that died with the previous process — the one
 /// reading it is looking for exactly that signal, so a stale one is worse than
-/// none. Resting states (`error`, `needs_help`, `done`) are left alone: they are
-/// conclusions the user still needs to see.
+/// none.
+///
+/// Only `working`. Resting states (`error`, `needs_help`, `done`) are conclusions
+/// the user still needs to see, and `offline` is left alone because it is already
+/// true until a watch says otherwise — rewriting it to `idle` would show a
+/// permanently broken source as healthy for the first few seconds of every launch.
 pub fn clear_stale_working(db: &DbPool) {
     let conn = db.lock();
     if let Err(e) = conn.execute(
-        "UPDATE ext_agents SET status='idle' WHERE status IN ('working','offline') AND enabled=1",
+        "UPDATE ext_agents SET status='idle' WHERE status='working' AND enabled=1",
         [],
     ) {
         log::error!("ext_agents::clear_stale_working: {}", e);
@@ -470,13 +474,18 @@ mod tests {
         let db = pool();
         let working = create(&db, &input("working")).unwrap();
         let helping = create(&db, &input("helping")).unwrap();
+        let broken = create(&db, &input("broken")).unwrap();
         set_status(&db, working, "working", "");
         set_status(&db, helping, "needs_help", "");
+        set_status(&db, broken, "offline", "");
 
         clear_stale_working(&db);
 
         assert_eq!(get(&db, working).unwrap().status, "idle");
         assert_eq!(get(&db, helping).unwrap().status, "needs_help");
+        // Already true, and rewriting it would show a permanently broken source as
+        // healthy for the first seconds of every launch.
+        assert_eq!(get(&db, broken).unwrap().status, "offline");
     }
 
     #[test]

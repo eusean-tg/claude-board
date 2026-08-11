@@ -265,9 +265,13 @@ fn publish_status(db: &DbPool, agent_id: i64, from: &str, to: &str, note: &str) 
 /// Raises the agent's question in the inbox, or adds to the one already there.
 ///
 /// The point of the help state is that the user finds out without watching the
-/// console, and the inbox is where they look. One live request per agent: a
-/// source that repeats "waiting for input" every retry should not produce a row
-/// per retry.
+/// console, and the inbox is where they look.
+///
+/// Called only when the status *changes* to `needs_help`, so a source that repeats
+/// "waiting for input" on every retry raises one question rather than one per
+/// line. The append branch is for an agent that recovers and then gets stuck
+/// again while its first question is still unanswered: that is a second thing to
+/// say about the same open matter, not a second matter.
 fn raise_help_request(db: &DbPool, agent: &ExtAgent, line: &str) {
     let existing = agent_requests::live_for_agent(db, agent.id);
     let result = match existing {

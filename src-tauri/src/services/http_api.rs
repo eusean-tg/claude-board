@@ -1007,6 +1007,11 @@ async fn agent_close(Path(id): Path<i64>) -> impl IntoResponse {
         )
             .into_response();
     }
+    // Release anything parked on it. Usually nobody is — the caller closing a
+    // request is normally the one that opened it — but a second process sharing
+    // the thread would otherwise wait out the safety-net re-check for an answer
+    // that is never coming.
+    super::agent_inbox::notify_replied(id);
     if let Some(app) = crate::app_handle() {
         use tauri::Emitter;
         app.emit("inbox:changed", &serde_json::json!({ "requestId": id }))

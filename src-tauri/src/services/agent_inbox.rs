@@ -133,11 +133,24 @@ mod tests {
     use crate::db::schema;
     use parking_lot::Mutex as PlMutex;
 
-    fn pool() -> DbPool {
+    /// A pool whose first request gets id `base + 1`.
+    ///
+    /// [`WAITERS`] is process-global — correct for the app, which has one database
+    /// — but every in-memory test pool starts its ids at 1. Tests run in parallel
+    /// in one process, so without distinct id spaces they register, notify and
+    /// unregister each other's waiters, and the failures land on whichever test
+    /// happened to be parked. Each test below claims its own base.
+    fn pool_from(base: i64) -> DbPool {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         schema::create_tables(&conn);
         schema::run_migrations(&conn);
+        conn.execute(
+            "INSERT INTO agent_requests (id, agent_name, title, status)
+             VALUES (?1, 'id-space seed', '', 'closed')",
+            [base],
+        )
+        .unwrap();
         Arc::new(PlMutex::new(conn))
     }
 
@@ -150,7 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_already_stored_returns_without_parking() {
-        let db = pool();
+        let db = pool_from(1000);
         let id = agent_requests::open(&db, None, "a", "t", "q").unwrap();
         agent_requests::add_message(&db, id, agent_requests::ROLE_USER, "answered already")
             .unwrap();
@@ -166,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_arriving_while_parked_wakes_the_waiter() {
-        let db = pool();
+        let db = pool_from(2000);
         let id = agent_requests::open(&db, None, "a", "t", "q").unwrap();
 
         let writer_db = db.clone();
@@ -188,7 +201,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_request_releases_the_waiter_with_no_answer() {
-        let db = pool();
+        let db = pool_from(3000);
         let id = agent_requests::open(&db, None, "a", "t", "q").unwrap();
 
         let writer_db = db.clone();
@@ -205,7 +218,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_deadline_is_honoured_when_nobody_answers() {
-        let db = pool();
+        let db = pool_from(4000);
         let id = agent_requests::open(&db, None, "a", "t", "q").unwrap();
         let started = Instant::now();
 
@@ -219,7 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_replies_newer_than_the_cursor_end_the_wait() {
-        let db = pool();
+        let db = pool_from(5000);
         let id = agent_requests::open(&db, None, "a", "t", "q").unwrap();
         let seen = agent_requests::add_message(&db, id, agent_requests::ROLE_USER, "old").unwrap();
 
