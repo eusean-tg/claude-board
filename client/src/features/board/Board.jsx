@@ -14,6 +14,8 @@ import {
   Map,
   Terminal,
   FileText,
+  Inbox,
+  Activity,
 } from 'lucide-react';
 import Column from './Column';
 import ListView from './ListView';
@@ -31,17 +33,24 @@ import {
   getTagColor,
 } from '../../lib/constants';
 import { notifyError } from '../../lib/api';
-import { IS_TAURI } from '../../lib/tauriEvents';
+import { IS_TAURI, tauriListen } from '../../lib/tauriEvents';
 import GitHubIssuesPanel from './GitHubIssuesPanel';
 import ErrorBoundary from '../../components/ErrorBoundary';
 const RoadmapView = lazyWithRetry(() => import('../roadmap/RoadmapView'), 'roadmap');
 const ArtifactsView = lazyWithRetry(() => import('../artifacts/ArtifactsView'), 'artifacts');
 const ProjectTerminal = lazyWithRetry(() => import('../terminal/ProjectTerminal'), 'terminal');
+// Both are project-independent — they read every agent and every open question,
+// whatever project it came from. They live in this strip because with a single
+// project the board is where you already are, not because they are scoped to it.
+const HomeView = lazyWithRetry(() => import('../home/HomeView'), 'home');
+const AgentsView = lazyWithRetry(() => import('../agents/AgentsView'), 'agents');
 import { useTranslation } from '../../i18n/I18nProvider';
 import { parseTags } from './TagBadge';
 import { api } from '../../lib/api';
 
 const VIEWS = [
+  // Home leads: it is the only tab that can be urgent, and a count rides it.
+  { id: 'home', labelKey: 'home.tab', icon: Inbox },
   { id: 'board', labelKey: 'board.board', icon: LayoutGrid },
   { id: 'list', labelKey: 'board.list', icon: List },
   { id: 'pipeline', labelKey: 'board.pipeline', icon: GitBranch },
@@ -49,6 +58,7 @@ const VIEWS = [
   { id: 'analytics', labelKey: 'board.analytics', icon: TrendingUp },
   { id: 'roadmap', labelKey: 'board.roadmap', icon: Map },
   { id: 'artifacts', labelKey: 'board.artifacts', icon: FileText },
+  { id: 'agents', labelKey: 'agents.tab', icon: Activity },
   { id: 'terminal', labelKey: 'board.terminal', icon: Terminal },
 ];
 
@@ -72,6 +82,7 @@ export default function Board({
   const [draggedTask, setDraggedTask] = useState(null);
   const [mobileTab, setMobileTab] = useState('backlog');
   const [viewMode, setViewMode] = useState('board');
+  const [inboxCount, setInboxCount] = useState(0);
   const [modelFilter, setModelFilter] = useState(null);
   const [tagFilter, setTagFilter] = useState([]);
   const [tagDropdownOpen, setTagDropdownOpen] = useState(false);
@@ -119,6 +130,29 @@ export default function Board({
     window.addEventListener('mousedown', close);
     return () => window.removeEventListener('mousedown', close);
   }, [tagDropdownOpen]);
+
+  // The Home count is kept here rather than inside HomeView: the whole point is
+  // that it is visible from whichever view you are on, and HomeView is lazy and
+  // unmounted until you open it.
+  useEffect(() => {
+    if (!IS_TAURI) return undefined;
+    // Started inside a promise so a synchronous throw — an api surface without the
+    // command, which is what an older build or a partial mock looks like — becomes
+    // a rejection this catch swallows. A count on a tab must never be able to take
+    // the board down with it.
+    const refresh = () =>
+      Promise.resolve()
+        .then(() => api.inboxCount())
+        .then((n) => setInboxCount(n || 0))
+        .catch(() => {});
+    refresh();
+    const offInbox = tauriListen('inbox:changed', refresh);
+    const offBlocker = tauriListen('blocker:raised', refresh);
+    return () => {
+      offInbox?.();
+      offBlocker?.();
+    };
+  }, []);
 
   // Models actually present in current tasks
   const { activeModels, modelCounts } = useMemo(() => {
@@ -184,6 +218,7 @@ export default function Board({
         <div className="flex items-center gap-1 px-4 pt-3 pb-1 flex-wrap" data-tour="view-tabs">
           {VIEWS.map((v) => {
             const Icon = v.icon;
+            const badge = v.id === 'home' && inboxCount > 0 ? inboxCount : null;
             return (
               <button
                 key={v.id}
@@ -196,6 +231,13 @@ export default function Board({
               >
                 <Icon size={13} />
                 <span className="hidden sm:inline">{t(v.labelKey)}</span>
+                {/* Outside the sm:hidden label, so the count survives the narrow
+                    layout where every tab is icon-only. */}
+                {badge !== null && (
+                  <span className="px-1.5 py-px rounded-full bg-red-500 text-white text-[9px] font-semibold leading-none">
+                    {badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -521,6 +563,36 @@ export default function Board({
             >
               <div className="flex-1 min-h-0 overflow-hidden">
                 <ProjectTerminal tasks={filteredTasks} />
+              </div>
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {viewMode === 'home' && (
+          <ErrorBoundary>
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center text-surface-500 text-sm">Loading...</div>
+              }
+            >
+              {/* px-4 pb-4 because these two own their layout rather than sitting in
+                  the board's column grid, which supplies its own padding. */}
+              <div className="flex-1 min-h-0 overflow-hidden px-4 pb-4">
+                <HomeView onOpenAgents={() => setViewMode('agents')} />
+              </div>
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {viewMode === 'agents' && (
+          <ErrorBoundary>
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center text-surface-500 text-sm">Loading...</div>
+              }
+            >
+              <div className="flex-1 min-h-0 overflow-hidden px-4 pb-4">
+                <AgentsView />
               </div>
             </Suspense>
           </ErrorBoundary>
