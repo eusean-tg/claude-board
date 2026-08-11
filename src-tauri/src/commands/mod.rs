@@ -9,6 +9,7 @@ pub mod claude_manager;
 pub mod discussion;
 pub mod ext_agents;
 pub mod flow_agents;
+pub mod flows;
 pub mod git_resources;
 pub mod git_utils;
 pub mod github;

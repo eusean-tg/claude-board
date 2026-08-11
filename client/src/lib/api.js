@@ -176,6 +176,14 @@ export const api = {
   updateRole: (id, data) => call('update_role', 'PUT', `/api/roles/${id}`, { id, ...data }, data),
   deleteRole: (id) => call('delete_role', 'DELETE', `/api/roles/${id}`, { id }),
 
+  // Browser development can render the Flow-agent library without access to
+  // Claude Manager's desktop filesystem. The Tauri block below overrides these.
+  listFlowAgents: (projectId) =>
+    IS_TAURI ? tauriCall('list_flow_agents', { projectId: Number(projectId) }) : Promise.resolve([]),
+  listCustomSkills: () => (IS_TAURI ? tauriCall('list_custom_skills') : Promise.resolve([])),
+  listMcpServers: () => (IS_TAURI ? tauriCall('list_mcp_servers') : Promise.resolve([])),
+  listAgents: () => (IS_TAURI ? tauriCall('list_agents') : Promise.resolve([])),
+
   // ─── Webhooks ───
   getWebhooks: (projectId) => call('get_webhooks', 'GET', `/api/projects/${projectId}/webhooks`, { projectId }),
   createWebhook: (projectId, data) =>
@@ -253,6 +261,18 @@ export const api = {
         deleteFlowAgent: (id) => tauriCall('delete_flow_agent', { id: Number(id) }),
         promoteRoleToAgent: (roleId, projectId) =>
           tauriCall('promote_role_to_agent', { roleId: Number(roleId), projectId: Number(projectId) }),
+        listFlows: (projectId) => tauriCall('list_flows', { projectId: Number(projectId) }),
+        getFlow: (id) => tauriCall('get_flow', { id: Number(id) }),
+        saveFlow: (id, input) =>
+          tauriCall('save_flow', { id: id == null ? null : Number(id), input }),
+        deleteFlow: (id) => tauriCall('delete_flow', { id: Number(id) }),
+        validateFlow: (projectId, graph) =>
+          tauriCall('validate_flow', { projectId: Number(projectId), graph }),
+        startFlowRun: (flowId) => tauriCall('start_flow_run', { flowId: Number(flowId) }),
+        listFlowRuns: (projectId) =>
+          tauriCall('list_flow_runs', { projectId: Number(projectId) }),
+        getFlowRun: (id) => tauriCall('get_flow_run', { id: Number(id) }),
+        stopFlowRun: (id) => tauriCall('stop_flow_run', { id: Number(id) }),
 
         // Attention inbox (Home).
         listInbox: (includeAnswered = true) => tauriCall('list_inbox', { includeAnswered }),

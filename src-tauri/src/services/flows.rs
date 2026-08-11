@@ -1,0 +1,544 @@
+use crate::db::{
+    self,
+    flows::{Flow, FlowGraph},
+    DbPool,
+};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowValidation {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub deliverable_sink: Option<String>,
+}
+
+impl FlowValidation {
+    pub fn is_valid(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledFlowRun {
+    pub run_id: i64,
+    pub group_id: i64,
+    pub task_ids: Vec<i64>,
+    pub target_task_id: i64,
+    pub trunk_branch: String,
+}
+
+pub fn validate_graph(db: &DbPool, project_id: i64, graph: &FlowGraph) -> FlowValidation {
+    let mut result = FlowValidation::default();
+    if graph.nodes.is_empty() {
+        result.errors.push("A flow needs at least one node".into());
+        return result;
+    }
+
+    let mut ids = HashSet::new();
+    for node in &graph.nodes {
+        if node.id.trim().is_empty() {
+            result.errors.push("Node IDs cannot be empty".into());
+        } else if !ids.insert(node.id.as_str()) {
+            result
+                .errors
+                .push(format!("Duplicate node ID: {}", node.id));
+        }
+        if !matches!(node.kind.as_str(), "work" | "review") {
+            result
+                .errors
+                .push(format!("Unknown node kind '{}' on {}", node.kind, node.id));
+        }
+        match db::flow_agents::get(db, node.agent_id) {
+            Some(agent)
+                if agent.project_id.is_none() || agent.project_id == Some(project_id) => {}
+            _ => result.errors.push(format!(
+                "Node {} references missing or inaccessible Flow agent {}",
+                node.id, node.agent_id
+            )),
+        }
+        if node.title.trim().is_empty() {
+            result
+                .errors
+                .push(format!("Node {} needs a title", node.id));
+        }
+    }
+
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut indegree: HashMap<&str, usize> = graph
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), 0))
+        .collect();
+    let mut incoming_any: HashMap<&str, usize> = indegree.clone();
+    for edge in &graph.edges {
+        if !matches!(
+            edge.condition.as_str(),
+            "always" | "on_success" | "on_failure" | "on_any"
+        ) {
+            result.errors.push(format!(
+                "Unknown edge condition '{}' from {} to {}",
+                edge.condition, edge.from, edge.to
+            ));
+        }
+        if !ids.contains(edge.from.as_str()) || !ids.contains(edge.to.as_str()) {
+            result.errors.push(format!(
+                "Edge {} → {} is dangling",
+                edge.from, edge.to
+            ));
+            continue;
+        }
+        if edge.from == edge.to {
+            result
+                .errors
+                .push(format!("Flow contains a cycle at {}", edge.from));
+        }
+        adjacency
+            .entry(edge.from.as_str())
+            .or_default()
+            .push(edge.to.as_str());
+        *indegree.entry(edge.to.as_str()).or_default() += 1;
+        *incoming_any.entry(edge.to.as_str()).or_default() += 1;
+    }
+
+    let mut queue: VecDeque<&str> = indegree
+        .iter()
+        .filter_map(|(id, count)| (*count == 0).then_some(*id))
+        .collect();
+    let mut seen = 0usize;
+    while let Some(id) = queue.pop_front() {
+        seen += 1;
+        for child in adjacency.get(id).into_iter().flatten() {
+            if let Some(count) = indegree.get_mut(child) {
+                *count -= 1;
+                if *count == 0 {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    if seen != graph.nodes.len() {
+        result.errors.push("Flow graph contains a cycle".into());
+    }
+
+    if result.errors.iter().any(|error| error.contains("dangling")) {
+        return result;
+    }
+
+    let success_edges: HashMap<&str, Vec<&str>> = graph
+        .edges
+        .iter()
+        .filter(|edge| matches!(edge.condition.as_str(), "always" | "on_success" | "on_any"))
+        .fold(HashMap::new(), |mut map, edge| {
+            map.entry(edge.from.as_str())
+                .or_default()
+                .push(edge.to.as_str());
+            map
+        });
+    let roots: Vec<&str> = incoming_any
+        .iter()
+        .filter_map(|(id, count)| (*count == 0).then_some(*id))
+        .collect();
+    let mut reachable = HashSet::new();
+    let mut wave: VecDeque<&str> = roots.into_iter().collect();
+    while let Some(id) = wave.pop_front() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        for child in success_edges.get(id).into_iter().flatten() {
+            wave.push_back(child);
+        }
+    }
+    let sinks: Vec<&str> = reachable
+        .iter()
+        .copied()
+        .filter(|id| {
+            success_edges
+                .get(id)
+                .map(|children| children.iter().all(|child| !reachable.contains(child)))
+                .unwrap_or(true)
+        })
+        .collect();
+    if sinks.len() != 1 {
+        result.errors.push(format!(
+            "Flow needs exactly one deliverable sink; found {}",
+            sinks.len()
+        ));
+    } else {
+        result.deliverable_sink = Some(sinks[0].to_string());
+    }
+
+    if graph.nodes.iter().any(|node| {
+        node.model
+            .to_ascii_lowercase()
+            .contains("codex")
+    }) {
+        result.warnings.push(
+            "Codex flow nodes use fresh per-task sessions and prompt-only skills".into(),
+        );
+    }
+    if db::projects::get_by_id(db, project_id)
+        .and_then(|project| project.require_approval)
+        .unwrap_or(0)
+        != 0
+        && graph.nodes.iter().any(|node| node.kind == "review")
+    {
+        result.warnings.push(
+            "Project approval and a reviewer node both gate completion".into(),
+        );
+    }
+    result
+}
+
+pub fn compile_run(
+    db: &DbPool,
+    flow: &Flow,
+    trunk_branch: &str,
+    base_branch: &str,
+) -> Result<CompiledFlowRun, String> {
+    let validation = validate_graph(db, flow.project_id, &flow.graph);
+    if !validation.is_valid() {
+        return Err(validation.errors.join("\n"));
+    }
+    let project = db::projects::get_by_id(db, flow.project_id).ok_or("Project not found")?;
+    let sink = validation.deliverable_sink.ok_or("Flow has no deliverable sink")?;
+    let mut node_tasks = HashMap::new();
+    let mut task_ids = Vec::with_capacity(flow.graph.nodes.len());
+
+    for node in &flow.graph.nodes {
+        let agent = db::flow_agents::get(db, node.agent_id).ok_or("Flow agent not found")?;
+        let model = if node.model.trim().is_empty() {
+            agent.model.as_str()
+        } else {
+            node.model.trim()
+        };
+        let effort = if node.thinking_effort.trim().is_empty() {
+            agent.thinking_effort.as_str()
+        } else {
+            node.thinking_effort.trim()
+        };
+        let task_id = db::tasks::create(
+            db,
+            flow.project_id,
+            node.title.trim(),
+            node.description.trim(),
+            0,
+            node.task_type.trim(),
+            node.acceptance_criteria.trim(),
+            model,
+            effort,
+            None,
+            Some("[\"flow\"]"),
+        );
+        if task_id <= 0 {
+            return Err(format!("Could not create task for node {}", node.id));
+        }
+        db::tasks::set_flow_agent(db, task_id, Some(node.agent_id));
+        db::workspaces::set_task_workspace(db, task_id, &[], &[])?;
+        node_tasks.insert(node.id.as_str(), task_id);
+        task_ids.push(task_id);
+    }
+
+    for edge in &flow.graph.edges {
+        db::dependencies::add_dependency(
+            db,
+            *node_tasks.get(edge.to.as_str()).ok_or("Missing edge target")?,
+            *node_tasks
+                .get(edge.from.as_str())
+                .ok_or("Missing edge source")?,
+            Some(edge.condition.as_str()),
+        )
+        .map_err(String::from)?;
+    }
+
+    let target_task_id = *node_tasks.get(sink.as_str()).ok_or("Missing sink task")?;
+    let root_id = db::tasks::get_by_id(db, target_task_id).and_then(|task| task.primary_root_id);
+    let group_id = db::task_groups::create_for_root(
+        db,
+        flow.project_id,
+        root_id,
+        trunk_branch,
+        base_branch,
+        target_task_id,
+        &task_ids,
+    )
+    .map_err(String::from)?;
+    let run_id = db::flows::create_run(
+        db,
+        Some(flow.id),
+        flow.project_id,
+        group_id,
+        &flow.graph,
+    )
+    .map_err(String::from)?;
+
+    let worktree_root = std::path::Path::new(&project.working_dir).join(".worktrees");
+    let mut agents = HashSet::new();
+    for node in &flow.graph.nodes {
+        let task_id = node_tasks[&node.id.as_str()];
+        db::flows::add_run_node(db, run_id, &node.id, task_id, node.agent_id, &node.kind)
+            .map_err(String::from)?;
+        if agents.insert(node.agent_id) {
+            let path = worktree_root.join(format!("flow-a{}-r{}", node.agent_id, run_id));
+            db::flows::create_agent_session(db, run_id, node.agent_id, path.to_str())
+                .map_err(String::from)?;
+        }
+    }
+    let _ = db::git_resources::upsert(
+        db,
+        flow.project_id,
+        root_id,
+        None,
+        Some(group_id),
+        "flow",
+        trunk_branch,
+        base_branch,
+        None,
+        "active",
+        None,
+    );
+    Ok(CompiledFlowRun {
+        run_id,
+        group_id,
+        task_ids,
+        target_task_id,
+        trunk_branch: trunk_branch.into(),
+    })
+}
+
+pub fn start_flow_run(
+    db: &DbPool,
+    app: &tauri::AppHandle,
+    flow: &Flow,
+    trunk_branch: &str,
+    base_branch: &str,
+) -> Result<db::flows::FlowRun, String> {
+    let project = db::projects::get_by_id(db, flow.project_id).ok_or("Project not found")?;
+    crate::services::orchestration::create_trunk_branch(
+        &project.working_dir,
+        trunk_branch,
+        base_branch,
+    )?;
+    let compiled = match compile_run(db, flow, trunk_branch, base_branch) {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            let mut command = crate::child_env::command("git");
+            let _ = command
+                .args(["branch", "-D", trunk_branch])
+                .current_dir(&project.working_dir)
+                .output();
+            return Err(error);
+        }
+    };
+    crate::services::queue::start_group_members(db, app, flow.project_id, compiled.group_id);
+    let run = db::flows::get_run(db, compiled.run_id).ok_or("Flow run disappeared")?;
+    use tauri::Emitter;
+    app.emit("flow_run:updated", &run).ok();
+    Ok(run)
+}
+
+pub fn stop_flow_run(
+    db: &DbPool,
+    app: &tauri::AppHandle,
+    run_id: i64,
+) -> Result<db::flows::FlowRun, String> {
+    let run = db::flows::get_run(db, run_id).ok_or("Flow run not found")?;
+    if run.status == "active" {
+        for node in db::flows::run_nodes(db, run_id) {
+            if crate::claude::runner::is_running(node.task_id)
+                || crate::claude::runner::is_starting(node.task_id)
+            {
+                crate::claude::runner::stop(node.task_id, db, app);
+            }
+        }
+        db::task_groups::finish(db, run.group_id, db::task_groups::STATUS_STOPPED)
+            .map_err(String::from)?;
+        db::flows::set_run_status(db, run_id, "stopped").map_err(String::from)?;
+    }
+    let run = db::flows::get_run(db, run_id).ok_or("Flow run disappeared")?;
+    use tauri::Emitter;
+    app.emit("flow_run:updated", &run).ok();
+    Ok(run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        flow_agents::{self, FlowAgentInput},
+        flows::{self, FlowEdge, FlowInput, FlowNode},
+        schema,
+    };
+    use parking_lot::Mutex;
+    use rusqlite::params;
+    use std::sync::Arc;
+
+    fn pool() -> DbPool {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        schema::create_tables(&conn);
+        schema::run_migrations(&conn);
+        let db = Arc::new(Mutex::new(conn));
+        db.lock()
+            .execute(
+                "INSERT INTO projects (id,name,slug,working_dir,pr_base_branch)
+                 VALUES (1,'one','one','/tmp','main')",
+                [],
+            )
+            .unwrap();
+        db
+    }
+
+    fn agent(db: &DbPool, project_id: Option<i64>, name: &str) -> i64 {
+        flow_agents::create(
+            db,
+            &FlowAgentInput {
+                project_id,
+                name: name.into(),
+                description: String::new(),
+                color: "#123456".into(),
+                avatar_seed: name.into(),
+                prompt: format!("You are {name}"),
+                model: "opus".into(),
+                thinking_effort: "high".into(),
+                permission_mode: "inherit".into(),
+                allowed_tools: String::new(),
+                skills: vec![],
+                mcp_servers: serde_json::json!({}),
+                memory: String::new(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn node(id: &str, agent_id: i64) -> FlowNode {
+        FlowNode {
+            id: id.into(),
+            kind: "work".into(),
+            agent_id,
+            title: id.into(),
+            description: format!("Do {id}"),
+            task_type: "feature".into(),
+            acceptance_criteria: format!("{id} complete"),
+            model: String::new(),
+            thinking_effort: String::new(),
+            position: serde_json::json!({}),
+        }
+    }
+
+    fn edge(from: &str, to: &str, condition: &str) -> FlowEdge {
+        FlowEdge {
+            from: from.into(),
+            to: to.into(),
+            condition: condition.into(),
+        }
+    }
+
+    #[test]
+    fn validation_accepts_a_single_deliverable_sink_and_conditional_side_branch() {
+        let db = pool();
+        let a = agent(&db, Some(1), "builder");
+        let graph = FlowGraph {
+            nodes: vec![node("start", a), node("deliver", a), node("recover", a)],
+            edges: vec![
+                edge("start", "deliver", "on_success"),
+                edge("start", "recover", "on_failure"),
+            ],
+            viewport: serde_json::Value::Null,
+        };
+
+        let result = validate_graph(&db, 1, &graph);
+
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.deliverable_sink.as_deref(), Some("deliver"));
+    }
+
+    #[test]
+    fn validation_reports_duplicates_dangling_edges_cycles_and_foreign_agents() {
+        let db = pool();
+        db.lock()
+            .execute(
+                "INSERT INTO projects (id,name,slug,working_dir) VALUES (2,'two','two','/tmp')",
+                [],
+            )
+            .unwrap();
+        let foreign = agent(&db, Some(2), "foreign");
+        let graph = FlowGraph {
+            nodes: vec![node("same", foreign), node("same", foreign)],
+            edges: vec![edge("same", "missing", "sometimes")],
+            viewport: serde_json::Value::Null,
+        };
+        let errors = validate_graph(&db, 1, &graph).errors.join("\n");
+        assert!(errors.contains("Duplicate node ID"));
+        assert!(errors.contains("inaccessible Flow agent"));
+        assert!(errors.contains("Unknown edge condition"));
+        assert!(errors.contains("dangling"));
+
+        let local = agent(&db, Some(1), "local");
+        let cycle = FlowGraph {
+            nodes: vec![node("a", local), node("b", local)],
+            edges: vec![edge("a", "b", "always"), edge("b", "a", "always")],
+            viewport: serde_json::Value::Null,
+        };
+        assert!(validate_graph(&db, 1, &cycle)
+            .errors
+            .iter()
+            .any(|error| error.contains("cycle")));
+    }
+
+    #[test]
+    fn compiler_materializes_every_node_edge_group_and_agent_session() {
+        let db = pool();
+        let builder = agent(&db, Some(1), "builder");
+        let reviewer = agent(&db, None, "reviewer");
+        let mut review = node("review", reviewer);
+        review.kind = "review".into();
+        review.model = "sonnet".into();
+        let graph = FlowGraph {
+            nodes: vec![node("build", builder), review, node("recover", builder)],
+            edges: vec![
+                edge("build", "review", "on_success"),
+                edge("build", "recover", "on_failure"),
+            ],
+            viewport: serde_json::Value::Null,
+        };
+        let flow_id = flows::save(
+            &db,
+            None,
+            &FlowInput {
+                project_id: 1,
+                name: "ship".into(),
+                description: String::new(),
+                graph,
+            },
+        )
+        .unwrap();
+
+        let compiled = compile_run(&db, &flows::get(&db, flow_id).unwrap(), "flow/trunk", "main")
+            .unwrap();
+
+        assert_eq!(compiled.task_ids.len(), 3);
+        assert_eq!(db::task_groups::members(&db, compiled.group_id).len(), 3);
+        assert_eq!(flows::run_nodes(&db, compiled.run_id).len(), 3);
+        assert!(flows::get_agent_session(&db, compiled.run_id, builder).is_some());
+        assert!(flows::get_agent_session(&db, compiled.run_id, reviewer).is_some());
+        let review_task = flows::run_nodes(&db, compiled.run_id)
+            .into_iter()
+            .find(|node| node.node_id == "review")
+            .and_then(|node| db::tasks::get_by_id(&db, node.task_id))
+            .unwrap();
+        assert_eq!(review_task.model.as_deref(), Some("sonnet"));
+        assert_eq!(review_task.agent_id, Some(reviewer));
+        let condition: String = db.lock().query_row(
+            "SELECT condition_type FROM task_dependencies d
+             JOIN flow_run_nodes child ON child.task_id=d.task_id
+             JOIN flow_run_nodes parent ON parent.task_id=d.depends_on_id
+             WHERE child.node_id='recover' AND parent.node_id='build'",
+            params![],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(condition, "on_failure");
+    }
+}
