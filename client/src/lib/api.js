@@ -245,6 +245,15 @@ export const api = {
           tauriCall('get_ext_agent_logs', { id: Number(id), limit, beforeId }),
         clearExtAgentLogs: (id) => tauriCall('clear_ext_agent_logs', { id: Number(id) }),
 
+        // Executable personas used by Agent Flows. Distinct from the external
+        // process monitors above, which only observe agents running elsewhere.
+        listFlowAgents: (projectId) => tauriCall('list_flow_agents', { projectId: Number(projectId) }),
+        createFlowAgent: (input) => tauriCall('create_flow_agent', { input }),
+        updateFlowAgent: (id, input) => tauriCall('update_flow_agent', { id: Number(id), input }),
+        deleteFlowAgent: (id) => tauriCall('delete_flow_agent', { id: Number(id) }),
+        promoteRoleToAgent: (roleId, projectId) =>
+          tauriCall('promote_role_to_agent', { roleId: Number(roleId), projectId: Number(projectId) }),
+
         // Attention inbox (Home).
         listInbox: (includeAnswered = true) => tauriCall('list_inbox', { includeAnswered }),
         inboxCount: () => tauriCall('inbox_count'),

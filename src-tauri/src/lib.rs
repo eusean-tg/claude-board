@@ -387,6 +387,12 @@ pub fn run() {
             commands::ext_agents::delete_ext_agent,
             commands::ext_agents::get_ext_agent_logs,
             commands::ext_agents::clear_ext_agent_logs,
+            // Executable personas used by Agent Flows
+            commands::flow_agents::list_flow_agents,
+            commands::flow_agents::create_flow_agent,
+            commands::flow_agents::update_flow_agent,
+            commands::flow_agents::delete_flow_agent,
+            commands::flow_agents::promote_role_to_agent,
             // Attention inbox (Home)
             commands::agent_inbox::list_inbox,
             commands::agent_inbox::inbox_count,
