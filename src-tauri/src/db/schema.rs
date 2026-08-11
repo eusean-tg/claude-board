@@ -482,6 +482,7 @@ pub fn create_tables(conn: &Connection) {
 
     ext_agent_tables(conn);
     flow_agent_tables(conn);
+    flow_tables(conn);
 
     // Indexes
     let indexes = [
@@ -717,6 +718,68 @@ fn flow_agent_tables(conn: &Connection) {
         ",
     )
     .expect("Failed to create flow agent tables");
+}
+
+fn flow_tables(conn: &Connection) {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS flows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            graph TEXT NOT NULL DEFAULT '{\"nodes\":[],\"edges\":[]}',
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_flows_project_name
+            ON flows(project_id, name COLLATE NOCASE);
+
+        CREATE TABLE IF NOT EXISTS flow_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            flow_id INTEGER,
+            project_id INTEGER NOT NULL,
+            group_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            graph_snapshot TEXT NOT NULL,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            started_at DATETIME DEFAULT (datetime('now','localtime')),
+            completed_at DATETIME,
+            FOREIGN KEY(flow_id) REFERENCES flows(id) ON DELETE SET NULL,
+            FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY(group_id) REFERENCES task_groups(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_runs_group ON flow_runs(group_id);
+        CREATE INDEX IF NOT EXISTS idx_flow_runs_project ON flow_runs(project_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS flow_run_nodes (
+            run_id INTEGER NOT NULL,
+            node_id TEXT NOT NULL,
+            task_id INTEGER NOT NULL UNIQUE,
+            agent_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            PRIMARY KEY(run_id, node_id),
+            FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+            FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+            FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT
+        );
+        CREATE INDEX IF NOT EXISTS idx_flow_run_nodes_run ON flow_run_nodes(run_id);
+
+        CREATE TABLE IF NOT EXISTS flow_agent_sessions (
+            run_id INTEGER NOT NULL,
+            agent_id INTEGER NOT NULL,
+            claude_session_id TEXT,
+            worktree_path TEXT,
+            last_task_id INTEGER,
+            PRIMARY KEY(run_id, agent_id),
+            FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+            FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT,
+            FOREIGN KEY(last_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+        );
+        ",
+    )
+    .expect("Failed to create flow tables");
 }
 
 fn col_exists(conn: &Connection, table: &str, col: &str) -> bool {
@@ -1385,6 +1448,7 @@ pub fn run_migrations(conn: &Connection) {
     // upgraded database ends up with exactly the fresh-install shape.
     ext_agent_tables(conn);
     flow_agent_tables(conn);
+    flow_tables(conn);
 }
 
 /// Cuts the `CHECK(status IN (...))` clause out of a `CREATE TABLE` statement,
