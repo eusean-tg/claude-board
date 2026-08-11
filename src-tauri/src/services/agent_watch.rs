@@ -245,6 +245,14 @@ fn emit(event: &str, payload: serde_json::Value) {
     }
 }
 
+/// Whether a status is one the user has to do something about.
+///
+/// The inbox shows exactly these, so this predicate decides both what appears on
+/// the Home page and when its count has to be re-read.
+pub fn needs_user(status: &str) -> bool {
+    status == ERROR || status == NEEDS_HELP
+}
+
 /// Publishes a status change: database first, then the UI.
 ///
 /// Same order as `claude::events::add_log` for the same reason — a client that
@@ -260,6 +268,13 @@ fn publish_status(db: &DbPool, agent_id: i64, from: &str, to: &str, note: &str) 
             "note": note,
         }),
     );
+    // Only when the agent crosses into or out of needing attention. A working/idle
+    // flip changes the card but not the inbox, and a chatty source produces those
+    // all day — telling the Home page to re-read on every one of them would be a
+    // steady stream of pointless queries.
+    if needs_user(from) != needs_user(to) {
+        emit("inbox:changed", json!({ "agentId": agent_id }));
+    }
 }
 
 /// Raises the agent's question in the inbox, or adds to the one already there.

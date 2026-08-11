@@ -85,6 +85,7 @@ pub(crate) fn router() -> Router {
         .route("/api/settings", get(get_settings).put(update_settings))
         // Agent inbox: how anything outside this app reaches the user.
         .route("/api/agents/ask", post(agent_ask))
+        .route("/api/agents/pending", get(agent_pending))
         .route("/api/agents/requests/{id}", get(agent_request_state))
         .route("/api/agents/requests/{id}/say", post(agent_say))
         .route("/api/agents/requests/{id}/close", post(agent_close))
@@ -966,6 +967,48 @@ async fn agent_say(Path(id): Path<i64>, Json(body): Json<AgentSayBody>) -> impl 
     )
     .await;
     Json(reply_json(id, replies.as_ref())).into_response()
+}
+
+/// What the user has asked this agent and is waiting on it for.
+///
+/// The inbound half of the conversation. An agent calls this at the start of a
+/// cycle, acts on anything it finds, and answers with `/say`. Cheap and empty
+/// almost always, so it costs a polling agent nothing to check:
+///
+///   curl -sS 'localhost:4000/api/agents/pending?agent=canary-remediator'
+///
+/// Keyed by name, so an agent needs to know only what it is called — not its row
+/// id, and not whether it has been registered in the board at all.
+async fn agent_pending(
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(agent) = params.get("agent").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "agent query parameter is required" })),
+        )
+            .into_response();
+    };
+    let pending = agent_requests::pending_for_agent(&db::get_db(), agent);
+    Json(serde_json::json!({
+        "agent": agent,
+        "count": pending.len(),
+        "requests": pending.iter().map(|r| serde_json::json!({
+            "requestId": r.id,
+            "title": r.title,
+            // The full thread: a follow-up needs what was already said to make sense.
+            "messages": r.messages.iter().map(|m| serde_json::json!({
+                "id": m.id,
+                "role": m.role,
+                "body": m.body,
+                "createdAt": m.created_at,
+            })).collect::<Vec<_>>(),
+            // What to act on now, lifted out so a caller does not have to walk the
+            // thread to find the newest thing said to it.
+            "ask": r.messages.last().map(|m| m.body.clone()).unwrap_or_default(),
+        })).collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// The whole conversation, for a caller that would rather poll than hold a

@@ -83,23 +83,94 @@ pub fn open(
     title: &str,
     body: &str,
 ) -> Result<i64, AppError> {
+    open_with_role(db, agent_id, agent_name, title, body, ROLE_AGENT)
+}
+
+/// Opens a request whose first turn is the user's.
+///
+/// The other direction: the user asks the agent something rather than answering
+/// it. Same table and same conversation, because a thread started from either end
+/// settles the same way — and the status rule already covers it, since a user turn
+/// means the request is not waiting on the user.
+pub fn open_from_user(
+    db: &DbPool,
+    agent_id: Option<i64>,
+    agent_name: &str,
+    title: &str,
+    body: &str,
+) -> Result<i64, AppError> {
+    open_with_role(db, agent_id, agent_name, title, body, ROLE_USER)
+}
+
+fn open_with_role(
+    db: &DbPool,
+    agent_id: Option<i64>,
+    agent_name: &str,
+    title: &str,
+    body: &str,
+    role: &str,
+) -> Result<i64, AppError> {
     if body.trim().is_empty() {
         return Err(AppError::Validation("Question cannot be empty".into()));
     }
+    // Whose move it is follows from who spoke, exactly as in `add_message`: an
+    // agent's opening question waits on the user, a user's waits on the agent.
+    let status = if role == ROLE_AGENT {
+        STATUS_OPEN
+    } else {
+        STATUS_ANSWERED
+    };
     let mut conn = db.lock();
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO agent_requests (agent_id, agent_name, title, status)
-         VALUES (?1, ?2, ?3, 'open')",
-        params![agent_id, agent_name.trim(), title.trim()],
+         VALUES (?1, ?2, ?3, ?4)",
+        params![agent_id, agent_name.trim(), title.trim(), status],
     )?;
     let id = tx.last_insert_rowid();
     tx.execute(
-        "INSERT INTO agent_request_messages (request_id, role, body) VALUES (?1, 'agent', ?2)",
-        params![id, body.trim()],
+        "INSERT INTO agent_request_messages (request_id, role, body) VALUES (?1, ?2, ?3)",
+        params![id, role, body.trim()],
     )?;
     tx.commit()?;
     Ok(id)
+}
+
+/// Threads where the user spoke last, for an agent coming to collect its messages.
+///
+/// Matched on name rather than id so a caller only has to know what it is called.
+/// An agent that has not been registered in the board still works: it is the same
+/// free-text name it puts on its own questions.
+pub fn pending_for_agent(db: &DbPool, agent_name: &str) -> Vec<AgentRequest> {
+    let mut requests: Vec<AgentRequest> = {
+        let conn = db.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT r.* FROM agent_requests r
+              WHERE r.agent_name = ?1
+                AND r.status != 'closed'
+                AND (SELECT role FROM agent_request_messages
+                      WHERE request_id = r.id ORDER BY id DESC LIMIT 1) = 'user'
+              ORDER BY r.id",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("agent_requests::pending_for_agent: {}", e);
+                return vec![];
+            }
+        };
+        let result = match stmt.query_map(params![agent_name.trim()], row_to) {
+            Ok(rows) => rows.flatten().collect(),
+            Err(e) => {
+                log::error!("agent_requests::pending_for_agent: {}", e);
+                return vec![];
+            }
+        };
+        result
+    };
+    for req in requests.iter_mut() {
+        req.messages = messages(db, req.id);
+    }
+    requests
 }
 
 /// Appends a turn and moves the request to whoever's move it now is.

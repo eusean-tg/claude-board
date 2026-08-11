@@ -6,9 +6,23 @@ const getAgentRequest = vi.fn();
 const replyAgentRequest = vi.fn();
 const closeAgentRequest = vi.fn();
 const answerBlocker = vi.fn();
+const getExtAgent = vi.fn();
+const getExtAgentLogs = vi.fn();
+const clearExtAgentLogs = vi.fn();
+const createAgentRequest = vi.fn();
 
 vi.mock('../../../lib/api', () => ({
-  api: { listInbox, getAgentRequest, replyAgentRequest, closeAgentRequest, answerBlocker },
+  api: {
+    listInbox,
+    getAgentRequest,
+    replyAgentRequest,
+    closeAgentRequest,
+    answerBlocker,
+    getExtAgent,
+    getExtAgentLogs,
+    clearExtAgentLogs,
+    createAgentRequest,
+  },
   notifyError: vi.fn(),
 }));
 
@@ -78,12 +92,48 @@ const blocker = (over = {}) => ({
   ...over,
 });
 
+const agentItem = (over = {}) => ({
+  kind: 'agent',
+  id: 5,
+  who: 'perf-sentinel',
+  title: '',
+  preview: '{"status":"preflight_failed"}',
+  status: 'open',
+  waiting: false,
+  createdAt: '2026-08-11 18:28:00',
+  lastActivityAt: '2026-08-11 18:28:00',
+  taskId: null,
+  taskKey: null,
+  projectId: null,
+  projectName: null,
+  answerKind: null,
+  context: null,
+  options: [],
+  agentId: 5,
+  agentStatus: 'error',
+  ...over,
+});
+
+const AGENT = {
+  id: 5,
+  name: 'perf-sentinel',
+  avatarVariant: 'bauhaus',
+  avatarSeed: 'perf-1',
+  status: 'error',
+  lastLine: '{"status":"preflight_failed"}',
+  lastSeenAt: '2026-08-11 18:28:00',
+  enabled: true,
+  watching: true,
+};
+
 let HomeView;
 beforeEach(async () => {
   vi.clearAllMocks();
   listeners = [];
   IS_TAURI = true;
   listInbox.mockResolvedValue([]);
+  getExtAgent.mockResolvedValue(AGENT);
+  getExtAgentLogs.mockResolvedValue([]);
   vi.resetModules();
   HomeView = (await import('../HomeView')).default;
 });
@@ -226,6 +276,106 @@ describe('HomeView', () => {
     render(<HomeView />);
 
     await waitFor(() => expect(screen.getByText('database is locked')).toBeTruthy());
+  });
+
+  it('shows a broken agent even though it asked nothing', async () => {
+    listInbox.mockResolvedValue([agentItem()]);
+
+    render(<HomeView />);
+
+    // The gap this closes: an agent failing every run needed to reach Home, not
+    // just colour a card on a tab you might not be looking at.
+    await waitFor(() => expect(screen.getByText('perf-sentinel')).toBeTruthy());
+    expect(screen.getByText('home.kindAgent')).toBeTruthy();
+    // Localised from the status rather than a label the backend wrote in English.
+    expect(screen.getByText('agents.status.error')).toBeTruthy();
+    expect(screen.getByText('{"status":"preflight_failed"}')).toBeTruthy();
+  });
+
+  it('counts a broken agent as something waiting on you', async () => {
+    listInbox.mockResolvedValue([agentItem()]);
+    render(<HomeView />);
+    await waitFor(() =>
+      expect(screen.getByText('home.subtitleOpen:{"count":1}')).toBeTruthy()
+    );
+  });
+
+  it('opens logs and an ask pane for a broken agent', async () => {
+    listInbox.mockResolvedValue([agentItem()]);
+
+    render(<HomeView />);
+    await waitFor(() => expect(screen.getByText('perf-sentinel')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.kindAgent'));
+
+    await waitFor(() => expect(getExtAgent).toHaveBeenCalledWith(5));
+    expect(screen.getByText('home.agent.logs')).toBeTruthy();
+    expect(screen.getByText('home.agent.ask')).toBeTruthy();
+    // Logs first: the reason it is here is usually visible in them.
+    await waitFor(() => expect(getExtAgentLogs).toHaveBeenCalled());
+  });
+
+  it('sends a question to the agent from the ask pane', async () => {
+    listInbox.mockResolvedValue([agentItem()]);
+    createAgentRequest.mockResolvedValue({ id: 9 });
+
+    render(<HomeView />);
+    await waitFor(() => expect(screen.getByText('perf-sentinel')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.kindAgent'));
+    await waitFor(() => expect(screen.getByText('home.agent.ask')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.agent.ask'));
+
+    const box = await waitFor(() => screen.getByPlaceholderText('home.agent.askPlaceholder'));
+    fireEvent.change(box, { target: { value: 'why did preflight fail?' } });
+    fireEvent.click(screen.getByText('home.agent.askSend'));
+
+    await waitFor(() =>
+      expect(createAgentRequest).toHaveBeenCalledWith(
+        5,
+        'perf-sentinel',
+        'home.agent.askTitle',
+        'why did preflight fail?'
+      )
+    );
+    // Reloaded, because the new thread only appears via the inbox.
+    await waitFor(() => expect(listInbox).toHaveBeenCalledTimes(2));
+  });
+
+  it('refuses to send an empty question', async () => {
+    listInbox.mockResolvedValue([agentItem()]);
+    render(<HomeView />);
+    await waitFor(() => expect(screen.getByText('perf-sentinel')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.kindAgent'));
+    await waitFor(() => expect(screen.getByText('home.agent.ask')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.agent.ask'));
+
+    await waitFor(() => expect(screen.getByText('home.agent.askSend')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.agent.askSend'));
+
+    expect(createAgentRequest).not.toHaveBeenCalled();
+  });
+
+  it('shows the existing thread rather than starting a second one', async () => {
+    // A thread the user already started with this agent: waiting on the agent, so
+    // it is in the list but not in the count.
+    const thread = request({ id: 9, agentId: 5, who: 'perf-sentinel', status: 'answered' });
+    listInbox.mockResolvedValue([agentItem(), thread]);
+    getAgentRequest.mockResolvedValue({
+      id: 9,
+      agentName: 'perf-sentinel',
+      status: 'answered',
+      messages: [{ id: 1, requestId: 9, role: 'user', body: 'why did preflight fail?' }],
+    });
+
+    render(<HomeView />);
+    await waitFor(() => expect(screen.getByText('home.kindAgent')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.kindAgent'));
+    await waitFor(() => expect(screen.getByText('home.agent.ask')).toBeTruthy());
+    fireEvent.click(screen.getByText('home.agent.ask'));
+
+    // The conversation, not a fresh composer — an agent collecting one message at a
+    // time should not be handed a pile of separate threads.
+    await waitFor(() => expect(screen.getByText('why did preflight fail?')).toBeTruthy());
+    expect(screen.queryByPlaceholderText('home.agent.askPlaceholder')).toBeNull();
   });
 
   it('says the inbox is desktop-only in a browser', async () => {

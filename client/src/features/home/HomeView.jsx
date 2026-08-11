@@ -7,7 +7,8 @@ import { AVATAR_COLORS } from '../../lib/constants';
 import { useTranslation } from '../../i18n/I18nProvider';
 import { IS_TAURI, tauriListen } from '../../lib/tauriEvents';
 import BlockerPanel from '../board/BlockerPanel';
-import { timeAgo } from '../agents/agentStatus';
+import { statusMeta, timeAgo } from '../agents/agentStatus';
+import AgentDetail from './AgentDetail';
 import RequestChat from './RequestChat';
 
 /** Unique across both id spaces, which overlap. */
@@ -21,6 +22,20 @@ const keyOf = (item) => `${item.kind}:${item.id}`;
  * process parked on the answer right now from one whose asker has gone away and
  * will read the reply on its next run.
  */
+/** What a row calls itself. Agent rows carry a status, not a rendered label. */
+function rowTitle(item, t) {
+  if (item.kind === 'agent') {
+    return t(statusMeta(item.agentStatus).labelKey);
+  }
+  return item.title;
+}
+
+function kindLabel(kind) {
+  if (kind === 'blocker') return 'home.kindBlocker';
+  if (kind === 'agent') return 'home.kindAgent';
+  return 'home.kindRequest';
+}
+
 function InboxRow({ item, selected, onSelect }) {
   const { t } = useTranslation();
   const open = item.status === 'open';
@@ -54,9 +69,22 @@ function InboxRow({ item, selected, onSelect }) {
             {item.waiting && <Zap size={10} className="text-claude shrink-0" />}
             {!open && <CheckCircle2 size={10} className="text-emerald-400/70 shrink-0" />}
           </div>
-          <p className="text-[11px] text-surface-300 mt-0.5 line-clamp-2">{item.title}</p>
+          <p
+            className={`text-[11px] mt-0.5 line-clamp-2 ${
+              item.kind === 'agent' ? statusMeta(item.agentStatus).text : 'text-surface-300'
+            }`}
+          >
+            {rowTitle(item, t)}
+          </p>
+          {/* An agent row's diagnosis is its last log line, which the other kinds
+              already carry in the title, so only this kind shows both. */}
+          {item.kind === 'agent' && item.preview && (
+            <p className="text-[10px] font-mono text-surface-500 mt-1 line-clamp-2 break-all">
+              {item.preview}
+            </p>
+          )}
           <div className="flex items-center gap-1.5 mt-1 text-[10px] text-surface-600">
-            <span>{item.kind === 'blocker' ? t('home.kindBlocker') : t('home.kindRequest')}</span>
+            <span>{t(kindLabel(item.kind))}</span>
             {item.createdAt && <span>· {timeAgo(item.createdAt)}</span>}
           </div>
         </div>
@@ -108,6 +136,10 @@ export default function HomeView({ onOpenAgents }) {
     if (!IS_TAURI) return undefined;
     const offInbox = tauriListen('inbox:changed', () => load());
     const offBlocker = tauriListen('blocker:raised', () => load());
+    // agent:status is not subscribed here: the watcher already emits
+    // inbox:changed when an agent crosses into or out of needing attention, and
+    // those are the only transitions that change this list. Listening to every
+    // working/idle flip would reload the page all day for nothing.
     return () => {
       offInbox?.();
       offBlocker?.();
@@ -118,6 +150,37 @@ export default function HomeView({ onOpenAgents }) {
   const selected = useMemo(
     () => items.find((i) => keyOf(i) === selectedKey) || null,
     [items, selectedKey]
+  );
+
+  useEffect(() => {
+    if (selected?.kind !== 'agent' || !selected.agentId) {
+      setSelectedAgent(null);
+      return undefined;
+    }
+    let alive = true;
+    api
+      .getExtAgent(selected.agentId)
+      .then((agent) => {
+        if (alive) setSelectedAgent(agent || null);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [selected?.kind, selected?.agentId]);
+
+  // The console needs the whole agent row, which an inbox item does not carry.
+  // Fetched on selection rather than joined into every item: it is only needed for
+  // the one row being looked at.
+  const [selectedAgent, setSelectedAgent] = useState(null);
+
+  // The live thread with an agent, if one exists. Read from the items already
+  // loaded rather than fetched: list_inbox returns every non-closed request, so a
+  // thread waiting on the agent is already here even though it is not in the count.
+  const threadFor = useCallback(
+    (agentId) =>
+      agentId ? items.find((i) => i.kind === 'request' && i.agentId === agentId) || null : null,
+    [items]
   );
 
   const answerBlocker = async (responses) => {
@@ -210,6 +273,13 @@ export default function HomeView({ onOpenAgents }) {
               </div>
             ) : selected.kind === 'request' ? (
               <RequestChat item={selected} onChanged={load} />
+            ) : selected.kind === 'agent' ? (
+              <AgentDetail
+                item={selected}
+                agent={selectedAgent}
+                thread={threadFor(selected.agentId)}
+                onChanged={load}
+              />
             ) : (
               <div className="h-full overflow-y-auto p-4">
                 <div className="mb-3 text-[11px] text-surface-500">
