@@ -480,6 +480,8 @@ pub fn create_tables(conn: &Connection) {
     )
     .expect("Failed to create tables");
 
+    ext_agent_tables(conn);
+
     // Indexes
     let indexes = [
         "CREATE INDEX IF NOT EXISTS idx_task_logs_task_id ON task_logs(task_id)",
@@ -522,6 +524,120 @@ pub fn create_tables(conn: &Connection) {
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_key_unique ON tasks(task_key) WHERE task_key != ''",
         "CREATE INDEX IF NOT EXISTS idx_scans_project ON scans(project_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_task_logs_task_type ON task_logs(task_id, log_type)",
+    ];
+    for idx in indexes {
+        conn.execute_batch(idx).ok();
+    }
+}
+
+/// Tables behind the Agents view and the attention inbox.
+///
+/// One function called from both [`create_tables`] and [`run_migrations`], rather
+/// than the same DDL written twice: these arrived after the first release, so a
+/// fresh database and an upgraded one have to end up identical, and two copies of
+/// a `CREATE TABLE` drift the moment one of them gains a column.
+///
+/// `ext_` prefixes the agent tables because "agent" already means two other
+/// things here — a running task's child process, and a Claude Code subagent
+/// definition. These rows are neither: they are long-lived processes outside this
+/// app that the board only watches.
+fn ext_agent_tables(conn: &Connection) {
+    conn.execute_batch(
+        "
+        -- A process running outside this app that the board tails and reports on.
+        CREATE TABLE IF NOT EXISTS ext_agents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            -- How the avatar is drawn: a boring-avatars variant plus its seed, so
+            -- renaming an agent does not have to change its face.
+            avatar_variant TEXT DEFAULT 'beam',
+            avatar_seed TEXT DEFAULT '',
+            -- 'file' is tailed with `tail -F`; 'command' is spawned and followed.
+            source_kind TEXT NOT NULL DEFAULT 'file' CHECK(source_kind IN ('file','command')),
+            source TEXT NOT NULL,
+            enabled INTEGER DEFAULT 1,
+            -- Quiet for this long and a working agent is called idle.
+            idle_after_secs INTEGER DEFAULT 45,
+            -- Optional line patterns that sharpen the derived status. Empty means
+            -- 'any output counts as working, nothing else is inferred'.
+            working_pattern TEXT DEFAULT '',
+            error_pattern TEXT DEFAULT '',
+            help_pattern TEXT DEFAULT '',
+            done_pattern TEXT DEFAULT '',
+            -- Unconstrained, like tasks.status: the legal values live in
+            -- services/agent_watch.rs, and a new one should not need a migration.
+            status TEXT DEFAULT 'offline',
+            last_line TEXT DEFAULT '',
+            last_seen_at DATETIME,
+            -- Retention, per agent: a firehose source must not grow the database
+            -- without bound.
+            max_lines INTEGER DEFAULT 5000,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime'))
+        );
+
+        -- Output lines, plus the status transitions interleaved among them.
+        --
+        -- Transitions live here rather than in their own table so the console
+        -- reads as one chronological story: the overnight narrative is 'working at
+        -- 08:47, asked for help at 08:52', and that only holds if both kinds share
+        -- an ordering.
+        CREATE TABLE IF NOT EXISTS ext_agent_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent_id INTEGER NOT NULL,
+            line TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'line' CHECK(kind IN ('line','status')),
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (agent_id) REFERENCES ext_agents(id) ON DELETE CASCADE
+        );
+
+        -- Something an agent needs the user for, and the conversation that settles it.
+        --
+        -- Deliberately not task_blockers: that table requires a task_id, and the
+        -- callers here have no task — a launchd job, a headless `claude -p` run, a
+        -- watched deployment. The two feed one inbox at the command layer instead.
+        CREATE TABLE IF NOT EXISTS agent_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            -- Set when a registered agent asked; NULL for an ad-hoc caller.
+            agent_id INTEGER,
+            -- Free text so an unregistered caller still has a name to show.
+            agent_name TEXT NOT NULL DEFAULT 'agent',
+            title TEXT NOT NULL DEFAULT '',
+            -- open: waiting on the user. answered: the user has replied.
+            -- closed: the agent is done with it, either way.
+            status TEXT NOT NULL DEFAULT 'open'
+                CHECK(status IN ('open','answered','closed')),
+            -- Bumped whenever either side speaks, so the inbox sorts by liveness
+            -- without joining the message table.
+            last_activity_at DATETIME DEFAULT (datetime('now','localtime')),
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            -- SET NULL, not CASCADE: deleting a watched agent must not delete the
+            -- question it asked, which may still be the reason the user is here.
+            FOREIGN KEY (agent_id) REFERENCES ext_agents(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_request_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('agent','user')),
+            body TEXT NOT NULL,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (request_id) REFERENCES agent_requests(id) ON DELETE CASCADE
+        );
+        ",
+    )
+    .expect("Failed to create ext agent tables");
+
+    let indexes = [
+        "CREATE INDEX IF NOT EXISTS idx_ext_agent_logs_agent
+            ON ext_agent_logs(agent_id, id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_ext_agents_name ON ext_agents(name)",
+        // The inbox reads open requests newest-first on every render and on every
+        // change event, so it gets its own partial index.
+        "CREATE INDEX IF NOT EXISTS idx_agent_requests_open
+            ON agent_requests(last_activity_at DESC) WHERE status != 'closed'",
+        "CREATE INDEX IF NOT EXISTS idx_agent_request_messages_request
+            ON agent_request_messages(request_id, id)",
     ];
     for idx in indexes {
         conn.execute_batch(idx).ok();
@@ -1184,6 +1300,10 @@ pub fn run_migrations(conn: &Connection) {
     // Reshape the artifacts table for explicit saves: no captured_hash or
     // conflict_at, no UNIQUE on a repository path, and a tags column.
     migrate_artifacts_v2(conn);
+
+    // Agents view and attention inbox. Same call as create_tables makes, so an
+    // upgraded database ends up with exactly the fresh-install shape.
+    ext_agent_tables(conn);
 }
 
 /// Cuts the `CHECK(status IN (...))` clause out of a `CREATE TABLE` statement,

@@ -1,3 +1,5 @@
+pub mod agent_inbox;
+pub mod agent_watch;
 pub mod artifact_store;
 pub mod artifacts;
 pub mod blockers;

@@ -286,6 +286,78 @@ pub fn open_for_task(db: &DbPool, task_id: i64) -> Option<Blocker> {
     Some(blocker)
 }
 
+/// An open question with enough of its task to be shown outside that task's page.
+///
+/// The inbox lists questions from every project at once, where a bare blocker is
+/// unidentifiable — the reader needs to know which agent, on which task, is
+/// waiting before deciding whether to answer it now.
+#[derive(Serialize, Clone, Debug)]
+pub struct OpenBlocker {
+    pub blocker: Blocker,
+    pub task_key: String,
+    pub task_title: String,
+    pub agent_name: String,
+    pub project_id: i64,
+    pub project_name: String,
+}
+
+/// Every open question across every project, oldest first.
+///
+/// Oldest first because these are things somebody is blocked on: the one that has
+/// been waiting longest is the one costing the most, which is the opposite of how
+/// a feed sorts.
+pub fn all_open(db: &DbPool) -> Vec<OpenBlocker> {
+    let conn = db.lock();
+    let mut stmt = match conn.prepare(
+        "SELECT b.*, t.task_key AS t_key, t.title AS t_title,
+                t.agent_name AS t_agent, t.project_id AS t_project,
+                p.name AS p_name
+           FROM task_blockers b
+           JOIN tasks t ON t.id = b.task_id
+           JOIN projects p ON p.id = t.project_id
+          WHERE b.status = 'open'
+          ORDER BY b.id",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("blockers all_open: {}", e);
+            return vec![];
+        }
+    };
+    let mut out: Vec<OpenBlocker> = Vec::new();
+    let mapped = stmt.query_map([], |row| {
+        Ok(OpenBlocker {
+            blocker: row_to_blocker(row)?,
+            task_key: row.get::<_, Option<String>>("t_key")?.unwrap_or_default(),
+            task_title: row.get("t_title")?,
+            agent_name: row.get::<_, Option<String>>("t_agent")?.unwrap_or_default(),
+            project_id: row.get("t_project")?,
+            project_name: row.get("p_name")?,
+        })
+    });
+    match mapped {
+        Ok(rows) => out.extend(rows.filter_map(|r| r.ok())),
+        Err(e) => log::error!("blockers all_open: {}", e),
+    }
+    // Options are fetched per row rather than joined: a join would repeat every
+    // blocker column once per option and need de-duplicating in Rust anyway.
+    for item in &mut out {
+        item.blocker.options = options_with(&conn, item.blocker.id);
+    }
+    out
+}
+
+/// How many questions are waiting on the user, across every project.
+pub fn open_count(db: &DbPool) -> i64 {
+    let conn = db.lock();
+    conn.query_row(
+        "SELECT COUNT(*) FROM task_blockers WHERE status='open'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
 /// Every question raised on a task, newest first, each with its options.
 ///
 /// The whole history rather than just the open one: what was asked and what was

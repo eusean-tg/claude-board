@@ -149,6 +149,12 @@ pub fn run() {
                 // Recover orphaned tasks and start auto-queue
                 services::queue::startup_recovery(app.handle());
 
+                // Re-attach the watches for external agents. After queue recovery
+                // because both reconcile state left by the previous process, and
+                // before the window opens so the Agents view has live statuses to
+                // render rather than the ones that were true at the last quit.
+                services::agent_watch::start_all();
+
                 // Refresh the model catalog in the background. Blocking HTTP on a
                 // dedicated thread keeps the splash screen and the model dropdown
                 // off the network path entirely.
@@ -371,6 +377,24 @@ pub fn run() {
             commands::webhooks::update_webhook,
             commands::webhooks::delete_webhook,
             commands::webhooks::test_webhook,
+            // External agents (Agents view)
+            commands::ext_agents::list_ext_agents,
+            commands::ext_agents::get_ext_agent,
+            commands::ext_agents::create_ext_agent,
+            commands::ext_agents::update_ext_agent,
+            commands::ext_agents::pause_ext_agent,
+            commands::ext_agents::resume_ext_agent,
+            commands::ext_agents::delete_ext_agent,
+            commands::ext_agents::get_ext_agent_logs,
+            commands::ext_agents::clear_ext_agent_logs,
+            // Attention inbox (Home)
+            commands::agent_inbox::list_inbox,
+            commands::agent_inbox::inbox_count,
+            commands::agent_inbox::get_agent_request,
+            commands::agent_inbox::create_agent_request,
+            commands::agent_inbox::reply_agent_request,
+            commands::agent_inbox::close_agent_request,
+            commands::agent_inbox::delete_agent_request,
             // Roles
             commands::roles::get_roles,
             commands::roles::get_global_roles,
@@ -548,6 +572,9 @@ pub fn run() {
         .run(|_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 services::queue::request_shutdown();
+                // Tailed children are ours: a `tail -F` left running would outlive
+                // the window that started it and never be reaped.
+                services::agent_watch::shutdown_all();
             }
         });
 }

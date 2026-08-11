@@ -250,6 +250,29 @@ pub fn notify_blocker_raised(app: &AppHandle, info: &TaskNotification, question:
     );
 }
 
+/// A watched agent outside this app asked for something.
+///
+/// Governed by `notify_blocker_raised` rather than a setting of its own: from the
+/// user's side this is the same event — a question is waiting and work has stopped
+/// until it is answered — and only the asker differs. A second toggle would let
+/// the two drift apart with no reason for them to.
+pub fn notify_agent_needs_help(app: &AppHandle, agent_name: &str, question: &str) {
+    let db = db::get_db();
+    let s = settings::get(&db);
+    if !s.notify_blocker_raised {
+        return;
+    }
+    let i = strings(&s.language);
+    let asked = question.trim();
+    let detail = if asked.is_empty() { i.body_blocker } else { asked };
+    let body = format!("{}\n\u{2753} {}", agent_name, detail);
+    send(
+        app,
+        &format!("Claude Board \u{2014} {}", i.blocker_raised),
+        &body,
+    );
+}
+
 // ─── Internal ───
 
 fn send(app: &AppHandle, title: &str, body: &str) {
