@@ -734,3 +734,14 @@ git log --oneline -8
 ```
 
 If verification required source changes, rerun the specific red-green cycle, stage only those files, and commit them as `fix: close agent flows m1 regressions`. If no source changes were needed, leave the milestone at the Task 6 commit.
+
+## CLI Spike Results
+
+Run on 2026-08-12 with Claude Code `2.1.222`.
+
+- `claude -p --help` exited `0` and documents both `--resume [value]` and `--allowedTools, --allowed-tools <tools...>`.
+- `claude -p "Reply with exactly FLOW_PROBE_ONE" --output-format stream-json --verbose` reached the model-call boundary but exited `1` with `Not logged in · Please run /login`. It still emitted a session ID.
+- `claude -p "Reply with exactly FLOW_PROBE_TWO" --resume "<emitted-session-id>" --output-format stream-json --verbose` accepted the explicit resume syntax and exited `1` with `No conversation found with session ID` because the unauthenticated first call could not create a resumable conversation.
+- `claude -p "Reply with exactly FLOW_SKILL_PROBE" --allowedTools "Skill(nonexistent-probe)" --output-format stream-json --verbose` accepted the `Skill(...)` pattern and reached authentication, then exited `1` with `Not logged in · Please run /login`.
+
+Selected behavior: retain explicit value-bearing `--resume` and generated `Skill(<name>)` allow-tool patterns. The installed parser accepts both forms. An authenticated end-to-end response/resume check remains unavailable on this machine until `claude /login` is completed.
