@@ -1475,6 +1475,97 @@ pub fn run_migrations(conn: &Connection) {
     ext_agent_tables(conn);
     flow_agent_tables(conn);
     flow_tables(conn);
+    migrate_flow_history_agent_fks(conn);
+}
+
+fn table_references(conn: &Connection, table: &str, parent: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA foreign_key_list({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(2)) else {
+        return false;
+    };
+    let found = rows.flatten().any(|referenced| referenced == parent);
+    found
+}
+
+/// Remove the agent foreign keys shipped by the first Agent Flows builds.
+///
+/// Run history deliberately keeps the numeric agent identity after an agent is
+/// deleted. SQLite cannot remove a foreign key in place, so upgraded databases
+/// need both history tables rebuilt once. Fresh databases already have the new
+/// shape and return before taking a write lock.
+pub(crate) fn migrate_flow_history_agent_fks(conn: &Connection) {
+    let rebuild_nodes = table_references(conn, "flow_run_nodes", "flow_agents");
+    let rebuild_sessions = table_references(conn, "flow_agent_sessions", "flow_agents");
+    if !rebuild_nodes && !rebuild_sessions {
+        return;
+    }
+
+    let foreign_keys_enabled = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(1)
+        != 0;
+    conn.execute_batch("PRAGMA foreign_keys = OFF").ok();
+    let rebuilt: Result<(), rusqlite::Error> = (|| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        if rebuild_nodes {
+            conn.execute_batch(
+                "
+                CREATE TABLE flow_run_nodes_history_v2 (
+                    run_id INTEGER NOT NULL,
+                    node_id TEXT NOT NULL,
+                    task_id INTEGER NOT NULL UNIQUE,
+                    agent_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    PRIMARY KEY(run_id, node_id),
+                    FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+                    FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                );
+                INSERT INTO flow_run_nodes_history_v2
+                    (run_id, node_id, task_id, agent_id, kind)
+                SELECT run_id, node_id, task_id, agent_id, kind FROM flow_run_nodes;
+                DROP TABLE flow_run_nodes;
+                ALTER TABLE flow_run_nodes_history_v2 RENAME TO flow_run_nodes;
+                CREATE INDEX idx_flow_run_nodes_run ON flow_run_nodes(run_id);
+                ",
+            )?;
+        }
+        if rebuild_sessions {
+            conn.execute_batch(
+                "
+                CREATE TABLE flow_agent_sessions_history_v2 (
+                    run_id INTEGER NOT NULL,
+                    agent_id INTEGER NOT NULL,
+                    claude_session_id TEXT,
+                    worktree_path TEXT,
+                    last_task_id INTEGER,
+                    PRIMARY KEY(run_id, agent_id),
+                    FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+                    FOREIGN KEY(last_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+                );
+                INSERT INTO flow_agent_sessions_history_v2
+                    (run_id, agent_id, claude_session_id, worktree_path, last_task_id)
+                SELECT run_id, agent_id, claude_session_id, worktree_path, last_task_id
+                  FROM flow_agent_sessions;
+                DROP TABLE flow_agent_sessions;
+                ALTER TABLE flow_agent_sessions_history_v2 RENAME TO flow_agent_sessions;
+                ",
+            )?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    })();
+    if let Err(error) = rebuilt {
+        log::error!(
+            "Removing Flow-agent foreign keys from run history failed: {}",
+            error
+        );
+        conn.execute_batch("ROLLBACK").ok();
+    }
+    if foreign_keys_enabled {
+        conn.execute_batch("PRAGMA foreign_keys = ON").ok();
+    }
 }
 
 /// Cuts the `CHECK(status IN (...))` clause out of a `CREATE TABLE` statement,
@@ -2297,6 +2388,87 @@ mod model_migration_tests {
             after_first,
             "a second run must be a no-op"
         );
+    }
+
+    #[test]
+    fn upgraded_flow_history_survives_agent_deletion() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn);
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            INSERT INTO projects (id, name, slug, working_dir)
+                VALUES (1, 'Board', 'board', '/tmp/board');
+            INSERT INTO tasks (id, project_id, title) VALUES (1, 1, 'Build');
+            INSERT INTO task_groups
+                (id, project_id, trunk_branch, base_branch, target_task_id)
+                VALUES (1, 1, 'trunk/flow/1', 'main', 1);
+            INSERT INTO flow_agents (id, project_id, name) VALUES (1, 1, 'Builder');
+            INSERT INTO flows (id, project_id, name) VALUES (1, 1, 'Ship');
+            INSERT INTO flow_runs
+                (id, flow_id, project_id, group_id, graph_snapshot)
+                VALUES (1, 1, 1, 1, '{}');
+            PRAGMA foreign_keys = OFF;
+            DROP TABLE flow_run_nodes;
+            DROP TABLE flow_agent_sessions;
+            CREATE TABLE flow_run_nodes (
+                run_id INTEGER NOT NULL,
+                node_id TEXT NOT NULL,
+                task_id INTEGER NOT NULL UNIQUE,
+                agent_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                PRIMARY KEY(run_id, node_id),
+                FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+                FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT
+            );
+            CREATE INDEX idx_flow_run_nodes_run ON flow_run_nodes(run_id);
+            CREATE TABLE flow_agent_sessions (
+                run_id INTEGER NOT NULL,
+                agent_id INTEGER NOT NULL,
+                claude_session_id TEXT,
+                worktree_path TEXT,
+                last_task_id INTEGER,
+                PRIMARY KEY(run_id, agent_id),
+                FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(last_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+            );
+            INSERT INTO flow_run_nodes VALUES (1, 'build', 1, 1, 'work');
+            INSERT INTO flow_agent_sessions VALUES (1, 1, 'session-1', '/tmp/wt', 1);
+            PRAGMA foreign_keys = ON;
+            ",
+        )
+        .unwrap();
+
+        assert!(conn
+            .execute("DELETE FROM flow_agents WHERE id=1", [])
+            .is_err());
+
+        migrate_flow_history_agent_fks(&conn);
+        migrate_flow_history_agent_fks(&conn);
+
+        assert!(!table_references(&conn, "flow_run_nodes", "flow_agents"));
+        assert!(!table_references(
+            &conn,
+            "flow_agent_sessions",
+            "flow_agents"
+        ));
+        conn.execute("DELETE FROM flow_agents WHERE id=1", [])
+            .unwrap();
+        let nodes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM flow_run_nodes", [], |row| row.get(0))
+            .unwrap();
+        let sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM flow_agent_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!((nodes, sessions), (1, 1));
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
     }
 
     #[test]

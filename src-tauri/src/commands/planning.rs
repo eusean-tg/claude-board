@@ -1216,9 +1216,8 @@ pub fn approve_flow_plan(
             .get("name")
             .and_then(|item| item.as_str())
             .unwrap_or("Flow agent");
-        let id = match db::flow_agents::create(
-            &db,
-            &db::flow_agents::FlowAgentInput {
+        let input =
+            match crate::commands::flow_agents::normalize_input(db::flow_agents::FlowAgentInput {
                 project_id: Some(project_id),
                 name: name.into(),
                 description: raw
@@ -1264,8 +1263,18 @@ pub fn approve_flow_plan(
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({})),
                 memory: String::new(),
-            },
-        ) {
+            }) {
+                Ok(input) => input,
+                Err(error) => {
+                    let conn = db.lock();
+                    for id in &created_agent_ids {
+                        let _ = conn
+                            .execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+                    }
+                    return Err(error);
+                }
+            };
+        let id = match db::flow_agents::create(&db, &input) {
             Ok(id) => id,
             Err(error) => {
                 let conn = db.lock();

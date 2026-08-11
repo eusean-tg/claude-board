@@ -35,7 +35,7 @@ fn validate(input: &FlowAgentInput) -> Result<(), String> {
     Ok(())
 }
 
-fn normalized(mut input: FlowAgentInput) -> Result<FlowAgentInput, String> {
+pub(crate) fn normalize_input(mut input: FlowAgentInput) -> Result<FlowAgentInput, String> {
     validate(&input)?;
     input.name = input.name.trim().into();
     input.description = input.description.trim().into();
@@ -91,7 +91,7 @@ pub fn list_flow_agents(project_id: i64) -> Vec<FlowAgent> {
 
 #[tauri::command]
 pub fn create_flow_agent(app: AppHandle, input: FlowAgentInput) -> Result<FlowAgent, String> {
-    let input = normalized(input)?;
+    let input = normalize_input(input)?;
     let db = db::get_db();
     let id = flow_agents::create(&db, &input).map_err(|error| db_error(error, &input.name))?;
     let agent = flow_agents::get(&db, id).ok_or("Flow agent disappeared after creation")?;
@@ -105,7 +105,7 @@ pub fn update_flow_agent(
     id: i64,
     input: FlowAgentInput,
 ) -> Result<FlowAgent, String> {
-    let input = normalized(input)?;
+    let input = normalize_input(input)?;
     let db = db::get_db();
     flow_agents::update(&db, id, &input).map_err(|error| db_error(error, &input.name))?;
     let agent = flow_agents::get(&db, id).ok_or("Flow agent not found")?;
@@ -198,6 +198,19 @@ mod tests {
         value.permission_mode = "allow-tools".into();
 
         assert!(validate(&value).unwrap_err().contains("at least one"));
+    }
+
+    #[test]
+    fn shared_normalizer_trims_generated_agent_fields() {
+        let mut value = input("  builder  ");
+        value.description = "  Ships changes  ".into();
+        value.prompt = "  Build carefully  ".into();
+
+        let value = normalize_input(value).unwrap();
+
+        assert_eq!(value.name, "builder");
+        assert_eq!(value.description, "Ships changes");
+        assert_eq!(value.prompt, "Build carefully");
     }
 
     #[test]
