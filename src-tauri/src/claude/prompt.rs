@@ -393,7 +393,10 @@ mod tests {
     #[test]
     fn agentless_prompt_stays_byte_identical() {
         let fixture = include_str!("testdata/minimal-agentless-prompt.txt");
-        assert_eq!(minimal_prompt(), fixture.strip_suffix('\n').unwrap_or(fixture));
+        assert_eq!(
+            minimal_prompt(),
+            fixture.strip_suffix('\n').unwrap_or(fixture)
+        );
     }
 
     fn flow_agent() -> crate::db::flow_agents::FlowAgent {

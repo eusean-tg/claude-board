@@ -87,6 +87,17 @@ describe('AgentLibraryPanel', () => {
     expect(api.createFlowAgent).not.toHaveBeenCalled();
   });
 
+  it('does not allow an empty selected-tools permission mode', async () => {
+    render(<AgentLibraryPanel projectId={7} />);
+    fireEvent.click(await screen.findByRole('button', { name: /new flow agent/i }));
+    fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'Reviewer' } });
+    fireEvent.change(screen.getByLabelText(/permissions/i), { target: { value: 'allow-tools' } });
+    fireEvent.click(screen.getByRole('button', { name: /^create$/i }));
+
+    expect(await screen.findByText(/choose at least one allowed tool or skill/i)).toBeInTheDocument();
+    expect(api.createFlowAgent).not.toHaveBeenCalled();
+  });
+
   it('edits persistent memory', async () => {
     api.listFlowAgents.mockResolvedValue([existing]);
     render(<AgentLibraryPanel projectId={7} />);
@@ -99,6 +110,17 @@ describe('AgentLibraryPanel', () => {
         4,
         expect.objectContaining({ memory: 'Remember review feedback.' }),
       ),
+    );
+  });
+
+  it('preserves a shared agent scope when editing from a project', async () => {
+    api.listFlowAgents.mockResolvedValue([{ ...existing, projectId: null, name: 'Shared builder' }]);
+    render(<AgentLibraryPanel projectId={7} />);
+    fireEvent.click(await screen.findByRole('button', { name: /edit shared builder/i }));
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() =>
+      expect(api.updateFlowAgent).toHaveBeenCalledWith(4, expect.objectContaining({ projectId: null })),
     );
   });
 

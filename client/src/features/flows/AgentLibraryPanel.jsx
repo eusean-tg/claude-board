@@ -304,6 +304,10 @@ export default function AgentLibraryPanel({ projectId, promotedAgentId, onPromot
   const save = async (event) => {
     event.preventDefault();
     setError('');
+    if (draft.permissionMode === 'allow-tools' && !draft.allowedTools.trim() && draft.skills.length === 0) {
+      setError('Choose at least one allowed tool or skill.');
+      return;
+    }
     let parsedMcp;
     try {
       parsedMcp = JSON.parse(draft.mcpServersText || '{}');
@@ -313,7 +317,7 @@ export default function AgentLibraryPanel({ projectId, promotedAgentId, onPromot
       return;
     }
     const input = {
-      projectId,
+      projectId: draft.id ? draft.projectId : projectId,
       name: draft.name.trim(),
       description: draft.description.trim(),
       color: draft.color,

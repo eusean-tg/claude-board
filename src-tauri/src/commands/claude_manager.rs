@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::process::Stdio;
 
 use crate::claude::prompt::SkillSummary;
+use crate::db::flow_agents;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -213,8 +214,9 @@ fn skill_summaries_from_dir(names: &[String], dir: &std::path::Path) -> Vec<Skil
         .iter()
         .map(|name| {
             let path = dir.join(format!("{}.md", name));
-            let description = std::fs::read_to_string(path)
-                .ok()
+            let description = flow_agents::is_safe_skill_name(name)
+                .then(|| std::fs::read_to_string(path).ok())
+                .flatten()
                 .map(|content| {
                     let (front_matter, body) = split_front_matter(&content);
                     yaml_field(front_matter, "description").unwrap_or_else(|| {
@@ -1448,10 +1450,8 @@ mod tests {
 
     #[test]
     fn selected_skill_summaries_prefer_front_matter_and_fall_back_to_body() {
-        let dir = std::env::temp_dir().join(format!(
-            "claude_board_skill_summary_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("claude_board_skill_summary_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("review.md"),
@@ -1464,10 +1464,8 @@ mod tests {
         )
         .unwrap();
 
-        let summaries = skill_summaries_from_dir(
-            &["review".into(), "release".into(), "missing".into()],
-            &dir,
-        );
+        let summaries =
+            skill_summaries_from_dir(&["review".into(), "release".into(), "missing".into()], &dir);
 
         assert_eq!(summaries.len(), 3);
         assert_eq!(summaries[0].name, "review");
@@ -1477,6 +1475,21 @@ mod tests {
         assert!(summaries[2].description.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn selected_skill_summaries_never_read_outside_the_skills_directory() {
+        let root =
+            std::env::temp_dir().join(format!("claude_board_skill_escape_{}", std::process::id()));
+        let dir = root.join("skills");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("private.md"), "Secret prompt material").unwrap();
+
+        let summaries = skill_summaries_from_dir(&["../private".into()], &dir);
+
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].description.is_empty());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

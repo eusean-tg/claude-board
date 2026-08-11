@@ -23,6 +23,15 @@ fn empty_object() -> serde_json::Value {
     serde_json::json!({})
 }
 
+pub fn is_safe_skill_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowAgent {

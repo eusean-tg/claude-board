@@ -9,13 +9,25 @@ fn validate(input: &FlowAgentInput) -> Result<(), String> {
     if input.name.trim().is_empty() {
         return Err("Name cannot be empty".into());
     }
-    if !["inherit", "auto-accept", "allow-tools", "default"]
-        .contains(&input.permission_mode.trim())
+    if !["inherit", "auto-accept", "allow-tools", "default"].contains(&input.permission_mode.trim())
     {
         return Err("Unknown permission mode".into());
     }
-    if input.skills.iter().any(|name| name.trim().is_empty()) {
-        return Err("Skill names cannot be empty".into());
+    if input
+        .skills
+        .iter()
+        .any(|name| !flow_agents::is_safe_skill_name(name))
+    {
+        return Err("Skill names must be simple names without path separators".into());
+    }
+    if input.permission_mode.trim() == "allow-tools"
+        && input
+            .allowed_tools
+            .split(',')
+            .all(|tool| tool.trim().is_empty())
+        && input.skills.is_empty()
+    {
+        return Err("Allow-tools mode requires at least one allowed tool or skill".into());
     }
     if !input.mcp_servers.is_object() {
         return Err("MCP servers must be a JSON object".into());
@@ -45,7 +57,10 @@ fn normalized(mut input: FlowAgentInput) -> Result<FlowAgentInput, String> {
 fn db_error(error: crate::error::AppError, name: &str) -> String {
     let message = error.to_string();
     if message.contains("UNIQUE") {
-        format!("A Flow agent named \"{}\" already exists in this scope", name)
+        format!(
+            "A Flow agent named \"{}\" already exists in this scope",
+            name
+        )
     } else {
         message
     }
@@ -167,6 +182,22 @@ mod tests {
         value.skills = vec!["review".into(), "  ".into()];
 
         assert!(validate(&value).unwrap_err().contains("Skill names"));
+    }
+
+    #[test]
+    fn validation_rejects_skill_path_segments() {
+        let mut value = input("builder");
+        value.skills = vec!["../../private-notes".into()];
+
+        assert!(validate(&value).unwrap_err().contains("Skill names"));
+    }
+
+    #[test]
+    fn validation_rejects_an_empty_allow_list() {
+        let mut value = input("builder");
+        value.permission_mode = "allow-tools".into();
+
+        assert!(validate(&value).unwrap_err().contains("at least one"));
     }
 
     #[test]

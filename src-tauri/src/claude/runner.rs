@@ -2,9 +2,7 @@ use super::events::{EventContext, UsageBaseline, UsageSession, UsageTracker};
 use super::prompt::build_prompt;
 use super::state_machine::{EngineConfig, TaskStatus};
 use crate::db::{self, DbPool};
-use crate::db::{
-    activity, attachments, flow_agents, projects, roles, snippets, tasks, templates,
-};
+use crate::db::{activity, attachments, flow_agents, projects, roles, snippets, tasks, templates};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -2457,8 +2455,7 @@ fn build_claude_args(
         );
     }
 
-    let mcp_config =
-        merge_claude_mcp_servers(&mcp_server_path, mcp_server_port, extra_mcp_servers);
+    let mcp_config = merge_claude_mcp_servers(&mcp_server_path, mcp_server_port, extra_mcp_servers);
     args.extend(["--mcp-config".to_string(), mcp_config.to_string()]);
     for dir in additional_dirs {
         args.extend(["--add-dir".to_string(), dir.clone()]);
@@ -2479,7 +2476,9 @@ fn build_claude_args(
         let mut seen = HashSet::new();
         tools.retain(|tool| seen.insert(tool.clone()));
         if tools.is_empty() {
-            args.push("--dangerously-skip-permissions".to_string());
+            log::warn!(
+                "Allow-tools mode has an empty allow-list; using Claude's safe default permissions"
+            );
         } else {
             for t in tools {
                 args.extend(["--allowedTools".to_string(), t]);
@@ -4173,13 +4172,8 @@ mod tests {
     #[test]
     fn task_values_beat_agent_values_and_agent_permissions_beat_project_permissions() {
         let agent = agent_settings("sonnet", "medium", "allow-tools", "Read,Edit");
-        let effective = resolve_agent_settings(
-            Some("opus"),
-            Some("high"),
-            Some(&agent),
-            "auto-accept",
-            "",
-        );
+        let effective =
+            resolve_agent_settings(Some("opus"), Some("high"), Some(&agent), "auto-accept", "");
 
         assert_eq!(effective.model, "opus");
         assert_eq!(effective.effort, "high");
@@ -4190,8 +4184,7 @@ mod tests {
     #[test]
     fn inherit_keeps_project_permissions() {
         let agent = agent_settings("sonnet", "medium", "inherit", "Read");
-        let effective =
-            resolve_agent_settings(None, None, Some(&agent), "default", "Bash");
+        let effective = resolve_agent_settings(None, None, Some(&agent), "default", "Bash");
 
         assert_eq!(effective.permission_mode, "default");
         assert_eq!(effective.allowed_tools, "Bash");
@@ -4229,6 +4222,24 @@ mod tests {
             allowed_tool_values(&args),
             vec!["Read", "Skill(review)", "Skill(security)"]
         );
+    }
+
+    #[test]
+    fn an_empty_allow_list_never_grants_unrestricted_access() {
+        let args = build_claude_args(
+            "work",
+            "sonnet",
+            "medium",
+            "allow-tools",
+            "",
+            &[],
+            None,
+            4000,
+            None,
+            &[],
+        );
+
+        assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
     }
 
     fn git(args: &[&str], dir: &Path) -> bool {

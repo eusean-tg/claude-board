@@ -500,6 +500,7 @@ export default {
   'flowAgents.empty': 'No Flow agents yet',
   'flowAgents.emptyDescription': 'Create an operator to reuse a persona, tools, and memory across tasks.',
   'flowAgents.invalidMcp': 'Additional MCP servers must be a valid JSON object.',
+  'flowAgents.emptyAllowList': 'Choose at least one allowed tool or skill.',
   'flowAgents.permissions': 'Permissions',
   'flowAgents.skills': 'Skills',
   'flowAgents.mcpServers': 'Additional MCP servers',
