@@ -2,7 +2,9 @@ use super::events::{EventContext, UsageBaseline, UsageSession, UsageTracker};
 use super::prompt::build_prompt;
 use super::state_machine::{EngineConfig, TaskStatus};
 use crate::db::{self, DbPool};
-use crate::db::{activity, attachments, projects, roles, snippets, tasks, templates};
+use crate::db::{
+    activity, attachments, flow_agents, projects, roles, snippets, tasks, templates,
+};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -84,6 +86,56 @@ impl AgentProvider {
             Self::Claude => crate::child_env::claude_command(),
             Self::Codex => crate::child_env::codex_command(),
         }
+    }
+}
+
+struct EffectiveAgentSettings {
+    model: String,
+    effort: String,
+    permission_mode: String,
+    allowed_tools: String,
+    skill_names: Vec<String>,
+    extra_mcp_servers: Option<serde_json::Value>,
+}
+
+fn first_nonblank(values: &[Option<&str>], fallback: &str) -> String {
+    values
+        .iter()
+        .flatten()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn resolve_agent_settings(
+    task_model: Option<&str>,
+    task_effort: Option<&str>,
+    agent: Option<&flow_agents::FlowAgent>,
+    project_permission_mode: &str,
+    project_allowed_tools: &str,
+) -> EffectiveAgentSettings {
+    let agent_model = agent.map(|value| value.model.as_str());
+    let agent_effort = agent.map(|value| value.thinking_effort.as_str());
+    let agent_overrides_permissions = agent
+        .map(|value| value.permission_mode.trim() != "inherit")
+        .unwrap_or(false);
+
+    EffectiveAgentSettings {
+        model: first_nonblank(&[task_model, agent_model], "sonnet"),
+        effort: first_nonblank(&[task_effort, agent_effort], "medium"),
+        permission_mode: if agent_overrides_permissions {
+            agent.unwrap().permission_mode.trim().to_string()
+        } else {
+            project_permission_mode.to_string()
+        },
+        allowed_tools: if agent_overrides_permissions {
+            agent.unwrap().allowed_tools.clone()
+        } else {
+            project_allowed_tools.to_string()
+        },
+        skill_names: agent.map(|value| value.skills.clone()).unwrap_or_default(),
+        extra_mcp_servers: agent.map(|value| value.mcp_servers.clone()),
     }
 }
 
@@ -2372,6 +2424,8 @@ fn build_claude_args(
     effort: &str,
     permission_mode: &str,
     allowed_tools: &str,
+    skill_names: &[String],
+    extra_mcp_servers: Option<&serde_json::Value>,
     mcp_server_port: u16,
     resume_session: Option<&str>,
     additional_dirs: &[String],
@@ -2403,15 +2457,8 @@ fn build_claude_args(
         );
     }
 
-    let mcp_config = serde_json::json!({
-        "mcpServers": {
-            "claude-board": {
-                "command": "node",
-                "args": [mcp_server_path],
-                "env": { "CLAUDE_BOARD_URL": format!("http://localhost:{}", mcp_server_port) }
-            }
-        }
-    });
+    let mcp_config =
+        merge_claude_mcp_servers(&mcp_server_path, mcp_server_port, extra_mcp_servers);
     args.extend(["--mcp-config".to_string(), mcp_config.to_string()]);
     for dir in additional_dirs {
         args.extend(["--add-dir".to_string(), dir.clone()]);
@@ -2422,16 +2469,20 @@ fn build_claude_args(
     if permission_mode == "auto-accept" {
         args.push("--dangerously-skip-permissions".to_string());
     } else if permission_mode == "allow-tools" {
-        let tools: Vec<&str> = allowed_tools
+        let mut tools: Vec<String> = allowed_tools
             .split(',')
             .map(|t| t.trim())
             .filter(|t| !t.is_empty())
+            .map(str::to_string)
             .collect();
+        tools.extend(skill_names.iter().map(|name| format!("Skill({})", name)));
+        let mut seen = HashSet::new();
+        tools.retain(|tool| seen.insert(tool.clone()));
         if tools.is_empty() {
             args.push("--dangerously-skip-permissions".to_string());
         } else {
             for t in tools {
-                args.extend(["--allowedTools".to_string(), t.to_string()]);
+                args.extend(["--allowedTools".to_string(), t]);
             }
         }
     }
@@ -2442,6 +2493,26 @@ fn build_claude_args(
     }
 
     args
+}
+
+fn merge_claude_mcp_servers(
+    sidecar_path: &str,
+    mcp_server_port: u16,
+    extra_mcp_servers: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut servers = extra_mcp_servers
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    servers.insert(
+        "claude-board".into(),
+        serde_json::json!({
+            "command": "node",
+            "args": [sidecar_path],
+            "env": { "CLAUDE_BOARD_URL": format!("http://localhost:{}", mcp_server_port) }
+        }),
+    );
+    serde_json::json!({ "mcpServers": servers })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2522,6 +2593,8 @@ fn build_agent_args(
     effort: &str,
     permission_mode: &str,
     allowed_tools: &str,
+    skill_names: &[String],
+    extra_mcp_servers: Option<&serde_json::Value>,
     mcp_server_port: u16,
     resume_session: Option<&str>,
     additional_dirs: &[String],
@@ -2533,6 +2606,8 @@ fn build_agent_args(
             effort,
             permission_mode,
             allowed_tools,
+            skill_names,
+            extra_mcp_servers,
             mcp_server_port,
             resume_session,
             additional_dirs,
@@ -3009,6 +3084,14 @@ fn start_inner(
     let revisions = tasks::get_revisions(&db, task_id);
     let enabled_snippets = snippets::get_enabled_by_project(&db, task.project_id);
     let role = task.role_id.and_then(|rid| roles::get_by_id(&db, rid));
+    let flow_agent = task
+        .agent_id
+        .and_then(|id| flow_agents::get(&db, id))
+        .filter(|agent| agent.project_id.is_none() || agent.project_id == Some(task.project_id));
+    let agent_skills = flow_agent
+        .as_ref()
+        .map(|agent| crate::commands::claude_manager::selected_skill_summaries(&agent.skills))
+        .unwrap_or_default();
 
     // Collect context from completed parent tasks (Agent Context Handoff)
     let parent_contexts: Vec<(String, String)> = {
@@ -3107,8 +3190,8 @@ fn start_inner(
         &task_attachments,
         &referenced_artifacts,
         role.as_ref(),
-        None,
-        &[],
+        flow_agent.as_ref(),
+        &agent_skills,
         task.project_id,
         &parent_contexts,
         template.as_ref(),
@@ -3119,11 +3202,18 @@ fn start_inner(
         Some(r) => build_resume_prompt(r, &prompt),
         None => prompt,
     };
-    let model = task.model.as_deref().unwrap_or("sonnet");
+    let effective = resolve_agent_settings(
+        task.model.as_deref(),
+        task.thinking_effort.as_deref(),
+        flow_agent.as_ref(),
+        project.permission_mode.as_deref().unwrap_or("auto-accept"),
+        project.allowed_tools.as_deref().unwrap_or(""),
+    );
+    let model = effective.model.as_str();
     let provider = AgentProvider::for_model(model);
-    let effort = task.thinking_effort.as_deref().unwrap_or("medium");
-    let permission_mode = project.permission_mode.as_deref().unwrap_or("auto-accept");
-    let allowed_tools = project.allowed_tools.as_deref().unwrap_or("");
+    let effort = effective.effort.as_str();
+    let permission_mode = effective.permission_mode.as_str();
+    let allowed_tools = effective.allowed_tools.as_str();
 
     // Snapshot baseline usage
     if let Some(current) = tasks::get_by_id(&db, task_id) {
@@ -3195,6 +3285,8 @@ fn start_inner(
         effort,
         permission_mode,
         allowed_tools,
+        &effective.skill_names,
+        effective.extra_mcp_servers.as_ref(),
         mcp_server_port,
         resume_session,
         &additional_dirs,
@@ -3419,6 +3511,8 @@ After all checks, you MUST output this exact JSON block as your final output:
         "low",
         permission_mode,
         allowed_tools,
+        &[],
+        None,
         mcp_server_port,
         // The auto-test is a fresh look at the finished work, not a continuation
         // of the session that produced it.
@@ -4041,6 +4135,101 @@ fn extract_test_report(text: &str) -> Option<serde_json::Value> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn agent_settings(
+        model: &str,
+        effort: &str,
+        permission_mode: &str,
+        allowed_tools: &str,
+    ) -> crate::db::flow_agents::FlowAgent {
+        crate::db::flow_agents::FlowAgent {
+            id: 9,
+            project_id: Some(1),
+            name: "Builder".into(),
+            description: String::new(),
+            color: "#123456".into(),
+            avatar_seed: String::new(),
+            prompt: String::new(),
+            model: model.into(),
+            thinking_effort: effort.into(),
+            permission_mode: permission_mode.into(),
+            allowed_tools: allowed_tools.into(),
+            skills: vec![],
+            mcp_servers: serde_json::json!({}),
+            memory: String::new(),
+            memory_updated_at: None,
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
+    fn allowed_tool_values(args: &[String]) -> Vec<String> {
+        args.windows(2)
+            .filter(|pair| pair[0] == "--allowedTools")
+            .map(|pair| pair[1].clone())
+            .collect()
+    }
+
+    #[test]
+    fn task_values_beat_agent_values_and_agent_permissions_beat_project_permissions() {
+        let agent = agent_settings("sonnet", "medium", "allow-tools", "Read,Edit");
+        let effective = resolve_agent_settings(
+            Some("opus"),
+            Some("high"),
+            Some(&agent),
+            "auto-accept",
+            "",
+        );
+
+        assert_eq!(effective.model, "opus");
+        assert_eq!(effective.effort, "high");
+        assert_eq!(effective.permission_mode, "allow-tools");
+        assert_eq!(effective.allowed_tools, "Read,Edit");
+    }
+
+    #[test]
+    fn inherit_keeps_project_permissions() {
+        let agent = agent_settings("sonnet", "medium", "inherit", "Read");
+        let effective =
+            resolve_agent_settings(None, None, Some(&agent), "default", "Bash");
+
+        assert_eq!(effective.permission_mode, "default");
+        assert_eq!(effective.allowed_tools, "Bash");
+    }
+
+    #[test]
+    fn sidecar_wins_mcp_name_conflicts() {
+        let extra = serde_json::json!({
+            "claude-board": {"command": "wrong"},
+            "gitlab": {"command": "gitlab-mcp"}
+        });
+
+        let merged = merge_claude_mcp_servers("/sidecar.js", 4000, Some(&extra));
+
+        assert_eq!(merged["mcpServers"]["claude-board"]["command"], "node");
+        assert_eq!(merged["mcpServers"]["gitlab"]["command"], "gitlab-mcp");
+    }
+
+    #[test]
+    fn allow_tools_adds_selected_skill_patterns_once() {
+        let args = build_claude_args(
+            "work",
+            "sonnet",
+            "medium",
+            "allow-tools",
+            "Read,Skill(review)",
+            &["review".into(), "security".into()],
+            None,
+            4000,
+            None,
+            &[],
+        );
+
+        assert_eq!(
+            allowed_tool_values(&args),
+            vec!["Read", "Skill(review)", "Skill(security)"]
+        );
+    }
 
     fn git(args: &[&str], dir: &Path) -> bool {
         let mut cmd = crate::child_env::command("git");
@@ -5657,8 +5846,20 @@ mod tests {
 
     #[test]
     fn the_resume_flag_is_only_passed_with_a_session_id() {
-        let base =
-            |resume| build_claude_args("p", "sonnet", "medium", "default", "", 4000, resume, &[]);
+        let base = |resume| {
+            build_claude_args(
+                "p",
+                "sonnet",
+                "medium",
+                "default",
+                "",
+                &[],
+                None,
+                4000,
+                resume,
+                &[],
+            )
+        };
 
         let with = base(Some("fac5d07c-c156-4a1a-a52d-916f91b8e8a9"));
         let pos = with.iter().position(|a| a == "--resume").expect("--resume");
@@ -5713,8 +5914,18 @@ mod tests {
     #[test]
     fn both_providers_receive_every_additional_writable_worktree() {
         let dirs = vec!["/tmp/backend".to_string(), "/tmp/network".to_string()];
-        let claude =
-            build_claude_args("work", "sonnet", "medium", "default", "", 4000, None, &dirs);
+        let claude = build_claude_args(
+            "work",
+            "sonnet",
+            "medium",
+            "default",
+            "",
+            &[],
+            None,
+            4000,
+            None,
+            &dirs,
+        );
         let codex = build_codex_args(
             "work",
             "gpt-5.6-sol",
