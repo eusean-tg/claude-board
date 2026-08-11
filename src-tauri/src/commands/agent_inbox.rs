@@ -294,8 +294,11 @@ pub fn reply_agent_request(
     // repaint is not on anyone's critical path.
     inbox_service::notify_replied(request_id);
     let req = agent_requests::get(&db, request_id).ok_or("Request not found")?;
-    app.emit("inbox:changed", serde_json::json!({ "requestId": request_id }))
-        .ok();
+    app.emit(
+        "inbox:changed",
+        serde_json::json!({ "requestId": request_id }),
+    )
+    .ok();
     Ok(req)
 }
 
@@ -309,8 +312,11 @@ pub fn close_agent_request(app: AppHandle, request_id: i64) -> Result<(), String
     let db = db::get_db();
     agent_requests::close(&db, request_id).map_err(|e| e.to_string())?;
     inbox_service::notify_replied(request_id);
-    app.emit("inbox:changed", serde_json::json!({ "requestId": request_id }))
-        .ok();
+    app.emit(
+        "inbox:changed",
+        serde_json::json!({ "requestId": request_id }),
+    )
+    .ok();
     Ok(())
 }
 
@@ -320,8 +326,11 @@ pub fn delete_agent_request(app: AppHandle, request_id: i64) -> Result<(), Strin
     agent_requests::delete(&db, request_id).map_err(|e| e.to_string())?;
     // A deleted request reads as closed to a parked agent, so release it too.
     inbox_service::notify_replied(request_id);
-    app.emit("inbox:changed", serde_json::json!({ "requestId": request_id }))
-        .ok();
+    app.emit(
+        "inbox:changed",
+        serde_json::json!({ "requestId": request_id }),
+    )
+    .ok();
     Ok(())
 }
 
@@ -405,8 +414,7 @@ mod tests {
         let asked: HashSet<i64> = agent_requests::list(db, false)
             .into_iter()
             .filter(|r| {
-                r.status == agent_requests::STATUS_OPEN
-                    && r.kind == agent_requests::KIND_QUESTION
+                r.status == agent_requests::STATUS_OPEN && r.kind == agent_requests::KIND_QUESTION
             })
             .filter_map(|r| r.agent_id)
             .collect();
@@ -497,7 +505,10 @@ mod tests {
         let pending = agent_requests::pending_for_agent(&db, "canary");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].status, agent_requests::STATUS_ANSWERED);
-        assert_eq!(pending[0].messages.last().unwrap().role, agent_requests::ROLE_USER);
+        assert_eq!(
+            pending[0].messages.last().unwrap().role,
+            agent_requests::ROLE_USER
+        );
 
         // Once the agent answers, it is no longer pending for the agent — it is the
         // user's move again.
@@ -557,9 +568,11 @@ mod tests {
 
         // Dedup is against unfinished actions only: once the user has dealt with
         // one, a fresh mention is a fresh thing to look at.
-        assert!(agent_requests::open_action(&db, None, "canary", "Ready", "line", link)
-            .unwrap()
-            .is_some());
+        assert!(
+            agent_requests::open_action(&db, None, "canary", "Ready", "line", link)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -584,8 +597,15 @@ mod tests {
     #[test]
     fn an_action_is_not_something_the_agent_collects() {
         let db = pool();
-        agent_requests::open_action(&db, None, "canary", "Ready", "line", "https://example.com/1")
-            .unwrap();
+        agent_requests::open_action(
+            &db,
+            None,
+            "canary",
+            "Ready",
+            "line",
+            "https://example.com/1",
+        )
+        .unwrap();
         // The agent produced it; handing it back would be a loop.
         assert!(agent_requests::pending_for_agent(&db, "canary").is_empty());
     }
@@ -603,7 +623,10 @@ mod tests {
             agent_watch::OFFLINE,
             agent_watch::PAUSED,
         ] {
-            assert!(!agent_watch::needs_user(quiet), "{quiet} should not page you");
+            assert!(
+                !agent_watch::needs_user(quiet),
+                "{quiet} should not page you"
+            );
         }
     }
 
@@ -630,8 +653,14 @@ mod tests {
             &blockers::NewBlocker::question(1, blockers::BlockerKind::FreeText, "Which way?"),
         )
         .unwrap();
-        agent_requests::open(&db, None, "canary", "Needs your input", "Retry or roll back?")
-            .unwrap();
+        agent_requests::open(
+            &db,
+            None,
+            "canary",
+            "Needs your input",
+            "Retry or roll back?",
+        )
+        .unwrap();
 
         let open_blockers = blockers::all_open(&db);
         assert_eq!(open_blockers.len(), 1);

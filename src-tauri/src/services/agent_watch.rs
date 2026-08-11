@@ -218,7 +218,9 @@ pub fn validate_pattern(field: &str, pattern: &Option<String>) -> Result<(), Str
     if p.is_empty() {
         return Ok(());
     }
-    Regex::new(p).map(|_| ()).map_err(|e| format!("{field}: {e}"))
+    Regex::new(p)
+        .map(|_| ())
+        .map_err(|e| format!("{field}: {e}"))
 }
 
 /// Expands a leading `~`, which is a shell courtesy the spawned process does not
@@ -348,13 +350,7 @@ fn raise_help_request(db: &DbPool, agent: &ExtAgent, line: &str) {
     let result = match existing {
         Some(req) => agent_requests::add_message(db, req.id, agent_requests::ROLE_AGENT, line)
             .map(|_| req.id),
-        None => agent_requests::open(
-            db,
-            Some(agent.id),
-            &agent.name,
-            "Needs your input",
-            line,
-        ),
+        None => agent_requests::open(db, Some(agent.id), &agent.name, "Needs your input", line),
     };
     match result {
         Ok(request_id) => {
@@ -416,7 +412,9 @@ fn reap_stale_watchers(db: &DbPool) {
         let Some(agent) = ext_agents::get(db, agent_id) else {
             continue;
         };
-        let Ok(argv) = build_argv(&agent) else { continue };
+        let Ok(argv) = build_argv(&agent) else {
+            continue;
+        };
         let Some(running) = command_of(pid) else {
             continue; // already gone
         };
@@ -805,10 +803,7 @@ mod tests {
     #[test]
     fn a_file_source_becomes_a_following_tail() {
         let argv = build_argv(&agent("file", "/tmp/x.log")).unwrap();
-        assert_eq!(
-            argv,
-            vec!["/usr/bin/tail", "-F", "-n", "50", "/tmp/x.log"]
-        );
+        assert_eq!(argv, vec!["/usr/bin/tail", "-F", "-n", "50", "/tmp/x.log"]);
     }
 
     #[test]
@@ -863,7 +858,10 @@ mod tests {
         let p = Patterns::compile(&a);
         // A line that trips both must be read as a request for help: the user can
         // act on that, whereas an error is only news.
-        assert_eq!(p.classify("ERROR: needs input to continue"), Some(NEEDS_HELP));
+        assert_eq!(
+            p.classify("ERROR: needs input to continue"),
+            Some(NEEDS_HELP)
+        );
         assert_eq!(p.classify("ERROR: exploded"), Some(ERROR));
     }
 
@@ -904,8 +902,12 @@ mod tests {
     fn an_edited_source_no_longer_matches_its_old_tail() {
         // An agent edited between runs would otherwise have its new argv compared
         // against the old process and, on a match, kill something arbitrary.
-        let before = build_argv(&agent("file", "/tmp/before.log")).unwrap().join(" ");
-        let after = build_argv(&agent("file", "/tmp/after.log")).unwrap().join(" ");
+        let before = build_argv(&agent("file", "/tmp/before.log"))
+            .unwrap()
+            .join(" ");
+        let after = build_argv(&agent("file", "/tmp/after.log"))
+            .unwrap()
+            .join(" ");
         assert_ne!(before, after);
     }
 

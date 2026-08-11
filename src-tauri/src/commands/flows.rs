@@ -46,8 +46,7 @@ pub fn save_flow(
 #[tauri::command]
 pub fn delete_flow(app: AppHandle, id: i64) -> Result<(), String> {
     flow_db::delete(&db::get_db(), id).map_err(String::from)?;
-    app.emit("flow:deleted", serde_json::json!({"id": id}))
-        .ok();
+    app.emit("flow:deleted", serde_json::json!({"id": id})).ok();
     Ok(())
 }
 
@@ -70,7 +69,11 @@ pub fn start_flow_run(app: AppHandle, flow_id: i64) -> Result<flow_db::FlowRun, 
     let slug = crate::claude::runner::generate_branch_slug(&flow.name);
     let trunk = crate::claude::runner::sanitize_branch_name(&format!(
         "trunk/flow/{}-{}",
-        if slug.is_empty() { "run" } else { slug.as_str() },
+        if slug.is_empty() {
+            "run"
+        } else {
+            slug.as_str()
+        },
         stamp
     ));
     flow_service::start_flow_run(&db, &app, &flow, &trunk, base)
@@ -94,4 +97,14 @@ pub fn get_flow_run(id: i64) -> Result<serde_json::Value, String> {
 #[tauri::command]
 pub fn stop_flow_run(app: AppHandle, id: i64) -> Result<flow_db::FlowRun, String> {
     flow_service::stop_flow_run(&db::get_db(), &app, id)
+}
+
+#[tauri::command]
+pub fn submit_review(
+    app: AppHandle,
+    task_id: i64,
+    submission: flow_service::ReviewSubmission,
+    mcp_port: u16,
+) -> Result<flow_service::ReviewOutcome, String> {
+    flow_service::submit_review(&db::get_db(), &app, task_id, &submission, mcp_port)
 }

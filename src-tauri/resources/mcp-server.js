@@ -8,7 +8,7 @@
  *
  * Tools: list_projects, list_project_roots, list_tasks, create_task, delegate_task, update_task, change_task_status,
  *        get_task_detail, delete_task, list_task_summary, list_artifacts, save_artifact,
- *        update_artifact, raise_blocker
+ *        update_artifact, submit_review, raise_blocker
  *
  * Each is registered through the local `tool()` helper, which requires the display
  * name clients show alongside the tool's own identifier.
@@ -474,6 +474,34 @@ tool(
 );
 
 // ─── raise_blocker ───
+tool(
+  'submit_review',
+  'Submit Flow Review',
+  'Submit the single verdict for a Flow review node. Only the active reviewer task may use this. Approve accepts the upstream work; request_changes sends actionable feedback to one direct upstream task and schedules another review; blocker asks the user to intervene.',
+  {
+    taskId: z.number().describe('The active review-node task ID'),
+    verdict: z.enum(['approve', 'request_changes', 'blocker']),
+    targetTaskId: z.number().optional().describe('Direct upstream task ID; required for request_changes'),
+    feedback: z.string().optional().describe('Actionable feedback, or the blocker question'),
+  },
+  async ({ taskId, verdict, targetTaskId, feedback }) => {
+    const outcome = await api(`/api/tasks/${taskId}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ verdict, targetTaskId, feedback: feedback || '' }),
+    });
+    const target = outcome.targetTaskId ? ` for task #${outcome.targetTaskId}` : '';
+    const suffix = outcome.duplicate ? ' (already recorded)' : '';
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Review verdict “${outcome.verdict}” accepted${target}${suffix}. Stop this reviewer session now.`,
+        },
+      ],
+    };
+  },
+);
+
 tool(
   'raise_blocker',
   'Ask the User',

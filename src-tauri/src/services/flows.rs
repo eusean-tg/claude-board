@@ -3,7 +3,7 @@ use crate::db::{
     flows::{Flow, FlowGraph},
     DbPool,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -30,6 +30,193 @@ pub struct CompiledFlowRun {
     pub trunk_branch: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSubmission {
+    pub verdict: String,
+    pub target_task_id: Option<i64>,
+    #[serde(default)]
+    pub feedback: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewOutcome {
+    pub verdict: String,
+    pub reviewer_task_id: i64,
+    pub target_task_id: Option<i64>,
+    pub blocker_id: Option<i64>,
+    pub duplicate: bool,
+}
+
+fn review_node(db: &DbPool, task_id: i64) -> Result<db::flows::FlowRunNode, String> {
+    let (_, node, _) = db::flows::run_context_for_task(db, task_id)
+        .ok_or("Task is not part of an active Flow agent session")?;
+    if node.kind != "review" {
+        return Err("Only review nodes can submit a review verdict".into());
+    }
+    Ok(node)
+}
+
+fn review_target(
+    db: &DbPool,
+    reviewer_task_id: i64,
+    target_task_id: i64,
+) -> Result<db::tasks::Task, String> {
+    let reviewer = review_node(db, reviewer_task_id)?;
+    let target = db::tasks::get_by_id(db, target_task_id).ok_or("Review target not found")?;
+    let target_node = db::flows::run_nodes(db, reviewer.run_id)
+        .into_iter()
+        .find(|node| node.task_id == target_task_id)
+        .ok_or("Review target must belong to the same flow run")?;
+    if target_node.run_id != reviewer.run_id
+        || !db::dependencies::get_parent_ids(db, reviewer_task_id).contains(&target_task_id)
+    {
+        return Err("Review target must be a direct upstream node in the same flow run".into());
+    }
+    Ok(target)
+}
+
+/// Extra instructions appended only to review-node prompts. Ordinary task prompts
+/// remain byte-for-byte unchanged.
+pub fn reviewer_instructions(db: &DbPool, reviewer_task_id: i64) -> Option<String> {
+    review_node(db, reviewer_task_id).ok()?;
+    let parents: Vec<_> = db::dependencies::get_parent_ids(db, reviewer_task_id)
+        .into_iter()
+        .filter_map(|id| db::tasks::get_by_id(db, id))
+        .collect();
+    if parents.is_empty() {
+        return None;
+    }
+    let upstream = parents
+        .iter()
+        .map(|task| {
+            format!(
+                "- targetTaskId: {}\n  title: {}\n  branch: {}\n  commits: {}\n  context: {}",
+                task.id,
+                task.title,
+                task.branch_name
+                    .as_deref()
+                    .unwrap_or("(shared flow worktree)"),
+                task.commits.as_deref().unwrap_or("(inspect git history)"),
+                task.context_summary
+                    .as_deref()
+                    .unwrap_or("(no handoff summary)")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "\n\n## Flow reviewer protocol\nReview the direct upstream work below. Inspect `git status`, `git log`, and the relevant diffs before deciding. Do not edit implementation files. Submit exactly one verdict with the MCP tool `submit_review`, using reviewer taskId `{reviewer_task_id}` and one of `approve`, `request_changes`, or `blocker`. For request_changes include targetTaskId and actionable feedback. After the tool accepts the verdict, stop.\n\n{upstream}"
+    ))
+}
+
+pub fn submit_review(
+    db: &DbPool,
+    app: &tauri::AppHandle,
+    reviewer_task_id: i64,
+    submission: &ReviewSubmission,
+    mcp_port: u16,
+) -> Result<ReviewOutcome, String> {
+    review_node(db, reviewer_task_id)?;
+    if let Some(saved) = db::flows::review_verdict(db, reviewer_task_id) {
+        return Ok(ReviewOutcome {
+            verdict: saved.verdict,
+            reviewer_task_id,
+            target_task_id: saved.target_task_id,
+            blocker_id: saved.blocker_id,
+            duplicate: true,
+        });
+    }
+
+    let verdict = submission.verdict.trim().to_ascii_lowercase();
+    let feedback = submission.feedback.trim();
+    let mut blocker_id = None;
+    match verdict.as_str() {
+        "approve" => {}
+        "request_changes" => {
+            if feedback.is_empty() {
+                return Err("request_changes requires actionable feedback".into());
+            }
+            let target_id = submission
+                .target_task_id
+                .ok_or("request_changes requires targetTaskId")?;
+            let target = review_target(db, reviewer_task_id, target_id)?;
+            let project = db::projects::get_by_id(db, target.project_id)
+                .ok_or("Review target project not found")?;
+            let cap = crate::claude::state_machine::EngineConfig::from_project(&project)
+                .max_auto_revisions;
+            if target.revision_count.unwrap_or(0) >= cap {
+                let question = format!(
+                    "Revision limit reached for ‘{}’. Decide how this review should proceed.",
+                    target.title
+                );
+                let id = db::blockers::create(
+                    db,
+                    &db::blockers::NewBlocker::question(
+                        reviewer_task_id,
+                        db::blockers::BlockerKind::FreeText,
+                        &question,
+                    )
+                    .with_header("Review blocked")
+                    .with_context(feedback),
+                )
+                .map_err(String::from)?;
+                db::tasks::update_status(db, reviewer_task_id, "blocked");
+                db::tasks::pause_timer(db, reviewer_task_id);
+                blocker_id = Some(id);
+            } else {
+                crate::commands::tasks::request_changes_inner(
+                    db, app, target_id, feedback, mcp_port,
+                )?;
+                // The reviewer must run again after the revised parent completes.
+                db::tasks::update_status(db, reviewer_task_id, "backlog");
+                db::tasks::pause_timer(db, reviewer_task_id);
+            }
+        }
+        "blocker" => {
+            if feedback.is_empty() {
+                return Err("blocker requires a question or explanation".into());
+            }
+            if let Some(target_id) = submission.target_task_id {
+                review_target(db, reviewer_task_id, target_id)?;
+            }
+            let id = db::blockers::create(
+                db,
+                &db::blockers::NewBlocker::question(
+                    reviewer_task_id,
+                    db::blockers::BlockerKind::FreeText,
+                    feedback,
+                )
+                .with_header("Reviewer needs input"),
+            )
+            .map_err(String::from)?;
+            db::tasks::update_status(db, reviewer_task_id, "blocked");
+            db::tasks::pause_timer(db, reviewer_task_id);
+            blocker_id = Some(id);
+        }
+        _ => return Err("verdict must be approve, request_changes, or blocker".into()),
+    }
+
+    db::flows::record_review_verdict(
+        db,
+        reviewer_task_id,
+        &verdict,
+        submission.target_task_id,
+        feedback,
+        blocker_id,
+    )
+    .map_err(String::from)?;
+    crate::claude::runner::emit_task_updated(db, app, reviewer_task_id);
+    Ok(ReviewOutcome {
+        verdict,
+        reviewer_task_id,
+        target_task_id: submission.target_task_id,
+        blocker_id,
+        duplicate: false,
+    })
+}
+
 pub fn validate_graph(db: &DbPool, project_id: i64, graph: &FlowGraph) -> FlowValidation {
     let mut result = FlowValidation::default();
     if graph.nodes.is_empty() {
@@ -52,8 +239,7 @@ pub fn validate_graph(db: &DbPool, project_id: i64, graph: &FlowGraph) -> FlowVa
                 .push(format!("Unknown node kind '{}' on {}", node.kind, node.id));
         }
         match db::flow_agents::get(db, node.agent_id) {
-            Some(agent)
-                if agent.project_id.is_none() || agent.project_id == Some(project_id) => {}
+            Some(agent) if agent.project_id.is_none() || agent.project_id == Some(project_id) => {}
             _ => result.errors.push(format!(
                 "Node {} references missing or inaccessible Flow agent {}",
                 node.id, node.agent_id
@@ -84,10 +270,9 @@ pub fn validate_graph(db: &DbPool, project_id: i64, graph: &FlowGraph) -> FlowVa
             ));
         }
         if !ids.contains(edge.from.as_str()) || !ids.contains(edge.to.as_str()) {
-            result.errors.push(format!(
-                "Edge {} → {} is dangling",
-                edge.from, edge.to
-            ));
+            result
+                .errors
+                .push(format!("Edge {} → {} is dangling", edge.from, edge.to));
             continue;
         }
         if edge.from == edge.to {
@@ -130,7 +315,7 @@ pub fn validate_graph(db: &DbPool, project_id: i64, graph: &FlowGraph) -> FlowVa
     let success_edges: HashMap<&str, Vec<&str>> = graph
         .edges
         .iter()
-        .filter(|edge| matches!(edge.condition.as_str(), "always" | "on_success" | "on_any"))
+        .filter(|edge| matches!(edge.condition.as_str(), "always" | "on_success"))
         .fold(HashMap::new(), |mut map, edge| {
             map.entry(edge.from.as_str())
                 .or_default()
@@ -170,14 +355,14 @@ pub fn validate_graph(db: &DbPool, project_id: i64, graph: &FlowGraph) -> FlowVa
         result.deliverable_sink = Some(sinks[0].to_string());
     }
 
-    if graph.nodes.iter().any(|node| {
-        node.model
-            .to_ascii_lowercase()
-            .contains("codex")
-    }) {
-        result.warnings.push(
-            "Codex flow nodes use fresh per-task sessions and prompt-only skills".into(),
-        );
+    if graph
+        .nodes
+        .iter()
+        .any(|node| node.model.to_ascii_lowercase().contains("codex"))
+    {
+        result
+            .warnings
+            .push("Codex flow nodes use fresh per-task sessions and prompt-only skills".into());
     }
     if db::projects::get_by_id(db, project_id)
         .and_then(|project| project.require_approval)
@@ -185,9 +370,9 @@ pub fn validate_graph(db: &DbPool, project_id: i64, graph: &FlowGraph) -> FlowVa
         != 0
         && graph.nodes.iter().any(|node| node.kind == "review")
     {
-        result.warnings.push(
-            "Project approval and a reviewer node both gate completion".into(),
-        );
+        result
+            .warnings
+            .push("Project approval and a reviewer node both gate completion".into());
     }
     result
 }
@@ -203,7 +388,9 @@ pub fn compile_run(
         return Err(validation.errors.join("\n"));
     }
     let project = db::projects::get_by_id(db, flow.project_id).ok_or("Project not found")?;
-    let sink = validation.deliverable_sink.ok_or("Flow has no deliverable sink")?;
+    let sink = validation
+        .deliverable_sink
+        .ok_or("Flow has no deliverable sink")?;
     let mut node_tasks = HashMap::new();
     let mut task_ids = Vec::with_capacity(flow.graph.nodes.len());
 
@@ -244,7 +431,9 @@ pub fn compile_run(
     for edge in &flow.graph.edges {
         db::dependencies::add_dependency(
             db,
-            *node_tasks.get(edge.to.as_str()).ok_or("Missing edge target")?,
+            *node_tasks
+                .get(edge.to.as_str())
+                .ok_or("Missing edge target")?,
             *node_tasks
                 .get(edge.from.as_str())
                 .ok_or("Missing edge source")?,
@@ -265,14 +454,8 @@ pub fn compile_run(
         &task_ids,
     )
     .map_err(String::from)?;
-    let run_id = db::flows::create_run(
-        db,
-        Some(flow.id),
-        flow.project_id,
-        group_id,
-        &flow.graph,
-    )
-    .map_err(String::from)?;
+    let run_id = db::flows::create_run(db, Some(flow.id), flow.project_id, group_id, &flow.graph)
+        .map_err(String::from)?;
 
     let worktree_root = std::path::Path::new(&project.working_dir).join(".worktrees");
     let mut agents = HashSet::new();
@@ -487,12 +670,14 @@ pub fn propagate_skips(db: &DbPool, group_id: i64) -> Vec<i64> {
             if incoming.is_empty() {
                 continue;
             }
-            let impossible = incoming.iter().any(|(condition, status)| match status.as_str() {
-                "skipped" => true,
-                "done" => condition == "on_failure",
-                "failed" => matches!(condition.as_str(), "always" | "on_success"),
-                _ => false,
-            });
+            let impossible = incoming
+                .iter()
+                .any(|(condition, status)| match status.as_str() {
+                    "skipped" => true,
+                    "done" => condition == "on_failure",
+                    "failed" => matches!(condition.as_str(), "always" | "on_success"),
+                    _ => false,
+                });
             if impossible {
                 changed.push(*task_id);
             }
@@ -636,6 +821,24 @@ mod tests {
     }
 
     #[test]
+    fn on_any_does_not_count_as_the_success_deliverable_path() {
+        let db = pool();
+        let a = agent(&db, Some(1), "builder");
+        let graph = FlowGraph {
+            nodes: vec![node("start", a), node("deliver", a), node("cleanup", a)],
+            edges: vec![
+                edge("start", "deliver", "on_success"),
+                edge("start", "cleanup", "on_any"),
+            ],
+            viewport: serde_json::Value::Null,
+        };
+
+        let result = validate_graph(&db, 1, &graph);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.deliverable_sink.as_deref(), Some("deliver"));
+    }
+
+    #[test]
     fn validation_reports_duplicates_dangling_edges_cycles_and_foreign_agents() {
         let db = pool();
         db.lock()
@@ -696,8 +899,13 @@ mod tests {
         )
         .unwrap();
 
-        let compiled = compile_run(&db, &flows::get(&db, flow_id).unwrap(), "flow/trunk", "main")
-            .unwrap();
+        let compiled = compile_run(
+            &db,
+            &flows::get(&db, flow_id).unwrap(),
+            "flow/trunk",
+            "main",
+        )
+        .unwrap();
 
         assert_eq!(compiled.task_ids.len(), 3);
         assert_eq!(db::task_groups::members(&db, compiled.group_id).len(), 3);
@@ -711,15 +919,115 @@ mod tests {
             .unwrap();
         assert_eq!(review_task.model.as_deref(), Some("sonnet"));
         assert_eq!(review_task.agent_id, Some(reviewer));
-        let condition: String = db.lock().query_row(
-            "SELECT condition_type FROM task_dependencies d
+        let condition: String = db
+            .lock()
+            .query_row(
+                "SELECT condition_type FROM task_dependencies d
              JOIN flow_run_nodes child ON child.task_id=d.task_id
              JOIN flow_run_nodes parent ON parent.task_id=d.depends_on_id
              WHERE child.node_id='recover' AND parent.node_id='build'",
-            params![],
-            |row| row.get(0),
-        ).unwrap();
+                params![],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(condition, "on_failure");
+    }
+
+    #[test]
+    fn reviewer_prompt_names_direct_upstream_work_and_the_verdict_tool() {
+        let db = pool();
+        let builder = agent(&db, Some(1), "builder");
+        let reviewer = agent(&db, Some(1), "reviewer");
+        let mut review = node("review", reviewer);
+        review.kind = "review".into();
+        let graph = FlowGraph {
+            nodes: vec![node("build", builder), review],
+            edges: vec![edge("build", "review", "on_success")],
+            viewport: serde_json::Value::Null,
+        };
+        let flow_id = flows::save(
+            &db,
+            None,
+            &FlowInput {
+                project_id: 1,
+                name: "reviewable".into(),
+                description: String::new(),
+                graph,
+            },
+        )
+        .unwrap();
+        let compiled = compile_run(
+            &db,
+            &flows::get(&db, flow_id).unwrap(),
+            "flow/trunk",
+            "main",
+        )
+        .unwrap();
+        let nodes = flows::run_nodes(&db, compiled.run_id);
+        let build_id = nodes
+            .iter()
+            .find(|node| node.node_id == "build")
+            .unwrap()
+            .task_id;
+        let review_id = nodes
+            .iter()
+            .find(|node| node.node_id == "review")
+            .unwrap()
+            .task_id;
+        db.lock().execute(
+            "UPDATE tasks SET branch_name='agent/build', commits='abc123 Ship it', context_summary='Implemented the API' WHERE id=?1",
+            params![build_id],
+        ).unwrap();
+
+        let prompt = reviewer_instructions(&db, review_id).unwrap();
+        assert!(prompt.contains("submit_review"));
+        assert!(prompt.contains(&format!("targetTaskId: {build_id}")));
+        assert!(prompt.contains("agent/build"));
+        assert!(prompt.contains("abc123 Ship it"));
+        assert!(prompt.contains("Implemented the API"));
+        assert!(reviewer_instructions(&db, build_id).is_none());
+    }
+
+    #[test]
+    fn reviewer_can_only_target_a_direct_parent_in_the_same_run() {
+        let db = pool();
+        let owner = agent(&db, Some(1), "owner");
+        let mut review = node("review", owner);
+        review.kind = "review".into();
+        let graph = FlowGraph {
+            nodes: vec![node("build", owner), review, node("side", owner)],
+            edges: vec![
+                edge("build", "review", "on_success"),
+                edge("build", "side", "on_failure"),
+            ],
+            viewport: serde_json::Value::Null,
+        };
+        let flow_id = flows::save(
+            &db,
+            None,
+            &FlowInput {
+                project_id: 1,
+                name: "authorization".into(),
+                description: String::new(),
+                graph,
+            },
+        )
+        .unwrap();
+        let compiled = compile_run(
+            &db,
+            &flows::get(&db, flow_id).unwrap(),
+            "flow/trunk",
+            "main",
+        )
+        .unwrap();
+        let ids: HashMap<_, _> = flows::run_nodes(&db, compiled.run_id)
+            .into_iter()
+            .map(|node| (node.node_id, node.task_id))
+            .collect();
+
+        assert!(review_target(&db, ids["review"], ids["build"]).is_ok());
+        assert!(review_target(&db, ids["review"], ids["side"]).is_err());
+        assert!(review_target(&db, ids["build"], ids["build"]).is_err());
     }
 
     #[test]
@@ -751,8 +1059,13 @@ mod tests {
             },
         )
         .unwrap();
-        let run = compile_run(&db, &flows::get(&db, flow_id).unwrap(), "flow/trunk", "main")
-            .unwrap();
+        let run = compile_run(
+            &db,
+            &flows::get(&db, flow_id).unwrap(),
+            "flow/trunk",
+            "main",
+        )
+        .unwrap();
         let ids: std::collections::HashMap<_, _> = flows::run_nodes(&db, run.run_id)
             .into_iter()
             .map(|node| (node.node_id, node.task_id))
@@ -762,9 +1075,27 @@ mod tests {
         let skipped = propagate_skips(&db, run.group_id);
 
         assert_eq!(skipped.len(), 2);
-        assert_eq!(db::tasks::get_by_id(&db, ids["recover"]).unwrap().status.as_deref(), Some("skipped"));
-        assert_eq!(db::tasks::get_by_id(&db, ids["cleanup"]).unwrap().status.as_deref(), Some("skipped"));
-        assert_eq!(db::tasks::get_by_id(&db, ids["deliver"]).unwrap().status.as_deref(), Some("backlog"));
+        assert_eq!(
+            db::tasks::get_by_id(&db, ids["recover"])
+                .unwrap()
+                .status
+                .as_deref(),
+            Some("skipped")
+        );
+        assert_eq!(
+            db::tasks::get_by_id(&db, ids["cleanup"])
+                .unwrap()
+                .status
+                .as_deref(),
+            Some("skipped")
+        );
+        assert_eq!(
+            db::tasks::get_by_id(&db, ids["deliver"])
+                .unwrap()
+                .status
+                .as_deref(),
+            Some("backlog")
+        );
     }
 
     #[test]
@@ -776,13 +1107,24 @@ mod tests {
             edges: vec![edge("start", "deliver", "on_success")],
             viewport: serde_json::Value::Null,
         };
-        let flow_id = flows::save(&db, None, &FlowInput {
-            project_id: 1,
-            name: "failure".into(),
-            description: String::new(),
-            graph,
-        }).unwrap();
-        let compiled = compile_run(&db, &flows::get(&db, flow_id).unwrap(), "flow/trunk", "main").unwrap();
+        let flow_id = flows::save(
+            &db,
+            None,
+            &FlowInput {
+                project_id: 1,
+                name: "failure".into(),
+                description: String::new(),
+                graph,
+            },
+        )
+        .unwrap();
+        let compiled = compile_run(
+            &db,
+            &flows::get(&db, flow_id).unwrap(),
+            "flow/trunk",
+            "main",
+        )
+        .unwrap();
         let ids: std::collections::HashMap<_, _> = flows::run_nodes(&db, compiled.run_id)
             .into_iter()
             .map(|node| (node.node_id, node.task_id))
@@ -791,8 +1133,14 @@ mod tests {
         propagate_skips(&db, compiled.group_id);
 
         assert!(finish_skipped_group_if_terminal(&db, compiled.group_id));
-        assert_eq!(flows::get_run(&db, compiled.run_id).unwrap().status, "failed");
-        assert_eq!(db::task_groups::get(&db, compiled.group_id).unwrap().status, db::task_groups::STATUS_FAILED);
+        assert_eq!(
+            flows::get_run(&db, compiled.run_id).unwrap().status,
+            "failed"
+        );
+        assert_eq!(
+            db::task_groups::get(&db, compiled.group_id).unwrap().status,
+            db::task_groups::STATUS_FAILED
+        );
     }
 
     #[test]
@@ -804,22 +1152,37 @@ mod tests {
             edges: vec![edge("one", "two", "on_success")],
             viewport: serde_json::Value::Null,
         };
-        let flow_id = flows::save(&db, None, &FlowInput {
-            project_id: 1,
-            name: "memory".into(),
-            description: String::new(),
-            graph,
-        }).unwrap();
-        let compiled = compile_run(&db, &flows::get(&db, flow_id).unwrap(), "flow/trunk", "main").unwrap();
+        let flow_id = flows::save(
+            &db,
+            None,
+            &FlowInput {
+                project_id: 1,
+                name: "memory".into(),
+                description: String::new(),
+                graph,
+            },
+        )
+        .unwrap();
+        let compiled = compile_run(
+            &db,
+            &flows::get(&db, flow_id).unwrap(),
+            "flow/trunk",
+            "main",
+        )
+        .unwrap();
         let run_nodes = flows::run_nodes(&db, compiled.run_id);
-        db.lock().execute(
-            "UPDATE tasks SET context_summary=?2 WHERE id=?1",
-            params![run_nodes[0].task_id, format!("{} useful", "x".repeat(4100))],
-        ).unwrap();
-        db.lock().execute(
-            "UPDATE tasks SET context_summary='   ' WHERE id=?1",
-            params![run_nodes[1].task_id],
-        ).unwrap();
+        db.lock()
+            .execute(
+                "UPDATE tasks SET context_summary=?2 WHERE id=?1",
+                params![run_nodes[0].task_id, format!("{} useful", "x".repeat(4100))],
+            )
+            .unwrap();
+        db.lock()
+            .execute(
+                "UPDATE tasks SET context_summary='   ' WHERE id=?1",
+                params![run_nodes[1].task_id],
+            )
+            .unwrap();
 
         finalize_run(&db, compiled.run_id, "completed").unwrap();
         let memory = flow_agents::get(&db, owner).unwrap().memory;

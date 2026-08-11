@@ -67,6 +67,7 @@ pub(crate) fn router() -> Router {
         .route("/api/tasks/{id}/revisions", get(task_revisions))
         .route("/api/tasks/{id}/roots", get(task_reference_roots))
         .route("/api/tasks/{id}/target-roots", get(task_target_roots))
+        .route("/api/tasks/{id}/review", post(submit_review))
         // Blockers
         .route("/api/tasks/{id}/blockers", post(raise_blocker))
         .route("/api/tasks/{id}/blockers/open", get(open_blocker))
@@ -375,6 +376,28 @@ async fn change_status(Path(id): Path<i64>, Json(body): Json<StatusBody>) -> imp
             };
             (code, Json(serde_json::json!({"error": e}))).into_response()
         }
+    }
+}
+
+async fn submit_review(
+    Path(id): Path<i64>,
+    Json(body): Json<crate::services::flows::ReviewSubmission>,
+) -> impl IntoResponse {
+    let Some(app) = crate::app_handle() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "App is still starting"})),
+        )
+            .into_response();
+    };
+    let port = crate::config::load_from_handle(&app).port;
+    match crate::services::flows::submit_review(&db::get_db(), &app, id, &body, port) {
+        Ok(outcome) => Json(to_json(&outcome)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response(),
     }
 }
 
@@ -902,22 +925,17 @@ async fn agent_ask(Json(body): Json<AgentAskBody>) -> impl IntoResponse {
         .to_string();
     let title = body.title.clone().unwrap_or_default();
 
-    let request_id = match agent_requests::open(
-        &db,
-        body.agent_id,
-        &agent_name,
-        &title,
-        &body.question,
-    ) {
-        Ok(id) => id,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response()
-        }
-    };
+    let request_id =
+        match agent_requests::open(&db, body.agent_id, &agent_name, &title, &body.question) {
+            Ok(id) => id,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
 
     notify_inbox_changed(request_id, &agent_name, &body.question);
 
@@ -934,16 +952,13 @@ async fn agent_ask(Json(body): Json<AgentAskBody>) -> impl IntoResponse {
 /// Adds a turn to an existing conversation, optionally waiting for the response.
 async fn agent_say(Path(id): Path<i64>, Json(body): Json<AgentSayBody>) -> impl IntoResponse {
     let db = db::get_db();
-    if let Err(e) = agent_requests::add_message(&db, id, agent_requests::ROLE_AGENT, &body.message) {
+    if let Err(e) = agent_requests::add_message(&db, id, agent_requests::ROLE_AGENT, &body.message)
+    {
         let code = match e {
             crate::error::AppError::NotFound(_) => StatusCode::NOT_FOUND,
             _ => StatusCode::BAD_REQUEST,
         };
-        return (
-            code,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
+        return (code, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
     }
 
     let agent_name = agent_requests::get(&db, id)
@@ -982,7 +997,11 @@ async fn agent_say(Path(id): Path<i64>, Json(body): Json<AgentSayBody>) -> impl 
 async fn agent_pending(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let Some(agent) = params.get("agent").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+    let Some(agent) = params
+        .get("agent")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "agent query parameter is required" })),

@@ -122,7 +122,7 @@ pub fn is_valid_transition(from: TaskStatus, to: TaskStatus) -> bool {
         | (Blocked, InProgress)     // answered, or user unblocked
         | (Blocked, Backlog)        // user parks it for later
         | (Blocked, Failed)         // user gives up on it
-        | (Backlog, Skipped)        // conditional path became impossible
+        | (Backlog, Skipped) // conditional path became impossible
     )
 }
 

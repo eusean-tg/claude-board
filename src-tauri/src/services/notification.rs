@@ -264,7 +264,11 @@ pub fn notify_agent_needs_help(app: &AppHandle, agent_name: &str, question: &str
     }
     let i = strings(&s.language);
     let asked = question.trim();
-    let detail = if asked.is_empty() { i.body_blocker } else { asked };
+    let detail = if asked.is_empty() {
+        i.body_blocker
+    } else {
+        asked
+    };
     let body = format!("{}\n\u{2753} {}", agent_name, detail);
     send(
         app,

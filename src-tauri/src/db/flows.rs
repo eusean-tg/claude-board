@@ -108,6 +108,17 @@ pub struct FlowAgentSession {
     pub last_task_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewVerdictRecord {
+    pub reviewer_task_id: i64,
+    pub verdict: String,
+    pub target_task_id: Option<i64>,
+    pub feedback: String,
+    pub blocker_id: Option<i64>,
+    pub created_at: Option<String>,
+}
+
 fn json_column<T: serde::de::DeserializeOwned>(row: &Row, name: &str) -> rusqlite::Result<T> {
     let raw: String = row.get(name)?;
     serde_json::from_str(&raw).map_err(|error| {
@@ -161,11 +172,22 @@ fn row_to_session(row: &Row) -> rusqlite::Result<FlowAgentSession> {
     })
 }
 
+fn row_to_review(row: &Row) -> rusqlite::Result<ReviewVerdictRecord> {
+    Ok(ReviewVerdictRecord {
+        reviewer_task_id: row.get("reviewer_task_id")?,
+        verdict: row.get("verdict")?,
+        target_task_id: row.get("target_task_id")?,
+        feedback: row.get("feedback")?,
+        blocker_id: row.get("blocker_id")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
 pub fn list_for_project(db: &DbPool, project_id: i64) -> Vec<Flow> {
     let conn = db.lock();
-    let mut stmt = match conn.prepare(
-        "SELECT * FROM flows WHERE project_id=?1 ORDER BY updated_at DESC, id DESC",
-    ) {
+    let mut stmt = match conn
+        .prepare("SELECT * FROM flows WHERE project_id=?1 ORDER BY updated_at DESC, id DESC")
+    {
         Ok(stmt) => stmt,
         Err(error) => {
             log::error!("flows::list_for_project prepare: {error}");
@@ -235,8 +257,8 @@ pub fn create_run(
     group_id: i64,
     snapshot: &FlowGraph,
 ) -> Result<i64, AppError> {
-    let snapshot = serde_json::to_string(snapshot)
-        .map_err(|error| AppError::Validation(error.to_string()))?;
+    let snapshot =
+        serde_json::to_string(snapshot).map_err(|error| AppError::Validation(error.to_string()))?;
     let conn = db.lock();
     conn.execute(
         "INSERT INTO flow_runs (flow_id,project_id,group_id,graph_snapshot)
@@ -248,7 +270,11 @@ pub fn create_run(
 
 pub fn get_run(db: &DbPool, id: i64) -> Option<FlowRun> {
     db.lock()
-        .query_row("SELECT * FROM flow_runs WHERE id=?1", params![id], row_to_run)
+        .query_row(
+            "SELECT * FROM flow_runs WHERE id=?1",
+            params![id],
+            row_to_run,
+        )
         .ok()
 }
 
@@ -264,12 +290,11 @@ pub fn run_for_group(db: &DbPool, group_id: i64) -> Option<FlowRun> {
 
 pub fn list_runs(db: &DbPool, project_id: i64) -> Vec<FlowRun> {
     let conn = db.lock();
-    let mut stmt = match conn.prepare(
-        "SELECT * FROM flow_runs WHERE project_id=?1 ORDER BY id DESC",
-    ) {
-        Ok(stmt) => stmt,
-        Err(_) => return vec![],
-    };
+    let mut stmt =
+        match conn.prepare("SELECT * FROM flow_runs WHERE project_id=?1 ORDER BY id DESC") {
+            Ok(stmt) => stmt,
+            Err(_) => return vec![],
+        };
     let result = match stmt.query_map(params![project_id], row_to_run) {
         Ok(rows) => rows.flatten().collect(),
         Err(_) => vec![],
@@ -308,9 +333,8 @@ pub fn add_run_node(
 
 pub fn run_nodes(db: &DbPool, run_id: i64) -> Vec<FlowRunNode> {
     let conn = db.lock();
-    let mut stmt = match conn.prepare(
-        "SELECT * FROM flow_run_nodes WHERE run_id=?1 ORDER BY rowid",
-    ) {
+    let mut stmt = match conn.prepare("SELECT * FROM flow_run_nodes WHERE run_id=?1 ORDER BY rowid")
+    {
         Ok(stmt) => stmt,
         Err(_) => return vec![],
     };
@@ -334,11 +358,7 @@ pub fn create_agent_session(
     Ok(())
 }
 
-pub fn get_agent_session(
-    db: &DbPool,
-    run_id: i64,
-    agent_id: i64,
-) -> Option<FlowAgentSession> {
+pub fn get_agent_session(db: &DbPool, run_id: i64, agent_id: i64) -> Option<FlowAgentSession> {
     db.lock()
         .query_row(
             "SELECT * FROM flow_agent_sessions WHERE run_id=?1 AND agent_id=?2",
@@ -350,12 +370,11 @@ pub fn get_agent_session(
 
 pub fn agent_sessions_for_run(db: &DbPool, run_id: i64) -> Vec<FlowAgentSession> {
     let conn = db.lock();
-    let mut stmt = match conn.prepare(
-        "SELECT * FROM flow_agent_sessions WHERE run_id=?1 ORDER BY agent_id",
-    ) {
-        Ok(stmt) => stmt,
-        Err(_) => return vec![],
-    };
+    let mut stmt =
+        match conn.prepare("SELECT * FROM flow_agent_sessions WHERE run_id=?1 ORDER BY agent_id") {
+            Ok(stmt) => stmt,
+            Err(_) => return vec![],
+        };
     let result = match stmt.query_map(params![run_id], row_to_session) {
         Ok(rows) => rows.flatten().collect(),
         Err(_) => vec![],
@@ -400,6 +419,47 @@ pub fn run_context_for_task(
     let run = get_run(db, node.run_id)?;
     let session = get_agent_session(db, node.run_id, node.agent_id)?;
     Some((run, node, session))
+}
+
+pub fn review_verdict(db: &DbPool, reviewer_task_id: i64) -> Option<ReviewVerdictRecord> {
+    db.lock()
+        .query_row(
+            "SELECT * FROM flow_review_verdicts WHERE reviewer_task_id=?1",
+            params![reviewer_task_id],
+            row_to_review,
+        )
+        .ok()
+}
+
+pub fn record_review_verdict(
+    db: &DbPool,
+    reviewer_task_id: i64,
+    verdict: &str,
+    target_task_id: Option<i64>,
+    feedback: &str,
+    blocker_id: Option<i64>,
+) -> Result<(), AppError> {
+    db.lock().execute(
+        "INSERT INTO flow_review_verdicts
+         (reviewer_task_id,verdict,target_task_id,feedback,blocker_id)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            reviewer_task_id,
+            verdict,
+            target_task_id,
+            feedback,
+            blocker_id
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn clear_review_verdict(db: &DbPool, reviewer_task_id: i64) -> Result<(), AppError> {
+    db.lock().execute(
+        "DELETE FROM flow_review_verdicts WHERE reviewer_task_id=?1",
+        params![reviewer_task_id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -500,14 +560,22 @@ mod tests {
 
         let mut changed = get(&db, flow_id).unwrap();
         changed.graph.nodes[0].title = "Changed later".into();
-        save(&db, Some(flow_id), &FlowInput {
-            project_id: 1,
-            name: changed.name,
-            description: changed.description,
-            graph: changed.graph,
-        }).unwrap();
+        save(
+            &db,
+            Some(flow_id),
+            &FlowInput {
+                project_id: 1,
+                name: changed.name,
+                description: changed.description,
+                graph: changed.graph,
+            },
+        )
+        .unwrap();
 
-        assert_eq!(get_run(&db, run_id).unwrap().graph_snapshot.nodes[0].title, "Investigate");
+        assert_eq!(
+            get_run(&db, run_id).unwrap().graph_snapshot.nodes[0].title,
+            "Investigate"
+        );
         assert_eq!(run_nodes(&db, run_id)[0].task_id, 10);
         assert_eq!(run_context_for_task(&db, 10).unwrap().0.id, run_id);
     }
@@ -526,7 +594,10 @@ mod tests {
         assert_eq!(session.last_task_id, Some(10));
 
         clear_agent_session(&db, run_id, 7).unwrap();
-        assert!(get_agent_session(&db, run_id, 7).unwrap().claude_session_id.is_none());
+        assert!(get_agent_session(&db, run_id, 7)
+            .unwrap()
+            .claude_session_id
+            .is_none());
     }
 
     #[test]

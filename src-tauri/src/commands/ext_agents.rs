@@ -5,7 +5,9 @@
 //! edited source that keeps tailing the old one is the bug this feature exists to
 //! avoid — so it lives here rather than being left to the caller.
 
-use crate::db::{self, ext_agents, ext_agents::AgentInput, ext_agents::ExtAgent, ext_agents::ExtAgentLog};
+use crate::db::{
+    self, ext_agents, ext_agents::AgentInput, ext_agents::ExtAgent, ext_agents::ExtAgentLog,
+};
 use crate::services::agent_watch;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -129,16 +131,13 @@ pub fn delete_ext_agent(app: AppHandle, id: i64) -> Result<(), String> {
     // batch forever.
     agent_watch::stop(id);
     ext_agents::delete(&db::get_db(), id).map_err(|e| e.to_string())?;
-    app.emit("agent:deleted", serde_json::json!({ "id": id })).ok();
+    app.emit("agent:deleted", serde_json::json!({ "id": id }))
+        .ok();
     Ok(())
 }
 
 #[tauri::command]
-pub fn get_ext_agent_logs(
-    id: i64,
-    limit: Option<i64>,
-    before_id: Option<i64>,
-) -> Vec<ExtAgentLog> {
+pub fn get_ext_agent_logs(id: i64, limit: Option<i64>, before_id: Option<i64>) -> Vec<ExtAgentLog> {
     ext_agents::logs(
         &db::get_db(),
         id,

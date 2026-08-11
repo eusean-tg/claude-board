@@ -299,9 +299,9 @@ pub fn get(db: &DbPool, id: i64) -> Option<AgentRequest> {
 
 pub fn messages(db: &DbPool, request_id: i64) -> Vec<RequestMessage> {
     let conn = db.lock();
-    let mut stmt = match conn.prepare(
-        "SELECT * FROM agent_request_messages WHERE request_id=?1 ORDER BY id",
-    ) {
+    let mut stmt = match conn
+        .prepare("SELECT * FROM agent_request_messages WHERE request_id=?1 ORDER BY id")
+    {
         Ok(s) => s,
         Err(e) => {
             log::error!("agent_requests::messages: {}", e);

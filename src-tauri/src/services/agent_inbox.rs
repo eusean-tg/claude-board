@@ -226,7 +226,10 @@ mod tests {
             .await
             .is_none());
 
-        assert!(started.elapsed() < Duration::from_secs(2), "waited too long");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited too long"
+        );
         assert!(!is_waiting_on(id));
     }
 

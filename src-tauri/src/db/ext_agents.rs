@@ -290,8 +290,8 @@ pub fn insert_lines(db: &DbPool, id: i64, lines: &[String]) -> Result<(), AppErr
     let mut conn = db.lock();
     let tx = conn.transaction()?;
     {
-        let mut stmt =
-            tx.prepare("INSERT INTO ext_agent_logs (agent_id, line, kind) VALUES (?1, ?2, 'line')")?;
+        let mut stmt = tx
+            .prepare("INSERT INTO ext_agent_logs (agent_id, line, kind) VALUES (?1, ?2, 'line')")?;
         for line in lines {
             stmt.execute(params![id, clamp_line(line)])?;
         }
@@ -372,15 +372,14 @@ pub fn set_watch_pid(db: &DbPool, id: i64, pid: Option<i64>) {
 /// nothing left to write to.
 pub fn recorded_watch_pids(db: &DbPool) -> Vec<(i64, i64)> {
     let conn = db.lock();
-    let mut stmt = match conn
-        .prepare("SELECT id, watch_pid FROM ext_agents WHERE watch_pid IS NOT NULL")
-    {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("ext_agents::recorded_watch_pids: {}", e);
-            return vec![];
-        }
-    };
+    let mut stmt =
+        match conn.prepare("SELECT id, watch_pid FROM ext_agents WHERE watch_pid IS NOT NULL") {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("ext_agents::recorded_watch_pids: {}", e);
+                return vec![];
+            }
+        };
     let result = match stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) {
         Ok(rows) => rows.flatten().collect(),
         Err(e) => {

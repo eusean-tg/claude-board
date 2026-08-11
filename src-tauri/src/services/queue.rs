@@ -251,7 +251,8 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
     {
         let skipped = crate::services::flows::propagate_skips(db, run.group_id);
         for task_id in skipped {
-            app.emit("task:updated", &tasks::get_by_id(db, task_id)).ok();
+            app.emit("task:updated", &tasks::get_by_id(db, task_id))
+                .ok();
         }
         crate::services::flows::finish_skipped_group_if_terminal(db, run.group_id);
     }
@@ -307,9 +308,7 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
         t.status.as_deref() == Some(TaskStatus::InProgress.as_str())
             && (runner::is_running(t.id) || runner::is_starting(t.id))
     }) {
-        if let Some((run, node, _)) =
-            crate::db::flows::run_context_for_task(db, running_task.id)
-        {
+        if let Some((run, node, _)) = crate::db::flows::run_context_for_task(db, running_task.id) {
             busy_agents.insert((run.id, node.agent_id));
         }
         let target_ids = db::workspaces::task_target_ids(db, running_task.id);
@@ -478,7 +477,8 @@ pub fn on_task_completed(db: &DbPool, app: &AppHandle, project_id: i64, task_id:
     if let Some(group) = crate::db::task_groups::for_task(db, task_id) {
         let skipped = crate::services::flows::propagate_skips(db, group.id);
         for skipped_id in skipped {
-            app.emit("task:updated", &tasks::get_by_id(db, skipped_id)).ok();
+            app.emit("task:updated", &tasks::get_by_id(db, skipped_id))
+                .ok();
         }
         if !crate::services::flows::finish_skipped_group_if_terminal(db, group.id) {
             start_group_members(db, app, project_id, group.id);
@@ -576,7 +576,8 @@ pub fn handle_task_failure(db: &DbPool, app: &AppHandle, project_id: i64, task_i
         if let Some(group) = crate::db::task_groups::for_task(db, task_id) {
             let skipped = crate::services::flows::propagate_skips(db, group.id);
             for skipped_id in skipped {
-                app.emit("task:updated", &tasks::get_by_id(db, skipped_id)).ok();
+                app.emit("task:updated", &tasks::get_by_id(db, skipped_id))
+                    .ok();
             }
             if !crate::services::flows::finish_skipped_group_if_terminal(db, group.id) {
                 start_group_members(db, app, project_id, group.id);

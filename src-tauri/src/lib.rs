@@ -402,6 +402,7 @@ pub fn run() {
             commands::flows::list_flow_runs,
             commands::flows::get_flow_run,
             commands::flows::stop_flow_run,
+            commands::flows::submit_review,
             // Attention inbox (Home)
             commands::agent_inbox::list_inbox,
             commands::agent_inbox::inbox_count,

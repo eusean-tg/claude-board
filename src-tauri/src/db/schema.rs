@@ -653,10 +653,26 @@ fn ext_agent_tables(conn: &Connection) {
     // runs before this function creates the tables — an ALTER against a table that
     // does not exist yet would be a silent no-op on a fresh database.
     let added = [
-        ("ext_agents", "action_pattern", "ALTER TABLE ext_agents ADD COLUMN action_pattern TEXT DEFAULT ''"),
-        ("ext_agents", "watch_pid", "ALTER TABLE ext_agents ADD COLUMN watch_pid INTEGER"),
-        ("agent_requests", "kind", "ALTER TABLE agent_requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'question'"),
-        ("agent_requests", "link", "ALTER TABLE agent_requests ADD COLUMN link TEXT DEFAULT ''"),
+        (
+            "ext_agents",
+            "action_pattern",
+            "ALTER TABLE ext_agents ADD COLUMN action_pattern TEXT DEFAULT ''",
+        ),
+        (
+            "ext_agents",
+            "watch_pid",
+            "ALTER TABLE ext_agents ADD COLUMN watch_pid INTEGER",
+        ),
+        (
+            "agent_requests",
+            "kind",
+            "ALTER TABLE agent_requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'question'",
+        ),
+        (
+            "agent_requests",
+            "link",
+            "ALTER TABLE agent_requests ADD COLUMN link TEXT DEFAULT ''",
+        ),
     ];
     for (table, column, sql) in added {
         if !col_exists(conn, table, column) {
@@ -776,6 +792,18 @@ fn flow_tables(conn: &Connection) {
             FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
             FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT,
             FOREIGN KEY(last_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS flow_review_verdicts (
+            reviewer_task_id INTEGER PRIMARY KEY,
+            verdict TEXT NOT NULL,
+            target_task_id INTEGER,
+            feedback TEXT NOT NULL DEFAULT '',
+            blocker_id INTEGER,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY(reviewer_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+            FOREIGN KEY(target_task_id) REFERENCES tasks(id) ON DELETE SET NULL,
+            FOREIGN KEY(blocker_id) REFERENCES task_blockers(id) ON DELETE SET NULL
         );
         ",
     )
