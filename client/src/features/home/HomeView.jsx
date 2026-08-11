@@ -1,0 +1,240 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Inbox, MessageSquare, RefreshCw, Zap } from 'lucide-react';
+import Avatar from 'boring-avatars';
+import { api } from '../../lib/api';
+import EmptyState from '../../components/EmptyState';
+import { AVATAR_COLORS } from '../../lib/constants';
+import { useTranslation } from '../../i18n/I18nProvider';
+import { IS_TAURI, tauriListen } from '../../lib/tauriEvents';
+import BlockerPanel from '../board/BlockerPanel';
+import { timeAgo } from '../agents/agentStatus';
+import RequestChat from './RequestChat';
+
+/** Unique across both id spaces, which overlap. */
+const keyOf = (item) => `${item.kind}:${item.id}`;
+
+/**
+ * One row in the inbox list.
+ *
+ * Red for something nobody has answered, quiet for something already dealt with.
+ * The `waiting` bolt is the important detail: it distinguishes a question with a
+ * process parked on the answer right now from one whose asker has gone away and
+ * will read the reply on its next run.
+ */
+function InboxRow({ item, selected, onSelect }) {
+  const { t } = useTranslation();
+  const open = item.status === 'open';
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(item)}
+      className={`w-full text-left px-3 py-3 rounded-lg border transition-colors ${
+        selected
+          ? 'bg-surface-800 border-claude/50'
+          : 'bg-surface-800/40 border-surface-700/40 hover:border-surface-600'
+      }`}
+    >
+      <div className="flex items-start gap-2.5">
+        <span
+          className={`inline-flex rounded-full shrink-0 ring-2 ${
+            open ? 'ring-red-500/50' : 'ring-surface-700'
+          }`}
+        >
+          <Avatar size={26} name={item.who} variant="beam" colors={AVATAR_COLORS} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs font-semibold text-surface-100 truncate">{item.who}</span>
+            {item.taskKey && (
+              <span className="px-1 py-px rounded text-[9px] font-mono bg-surface-700/60 text-surface-400 shrink-0">
+                {item.taskKey}
+              </span>
+            )}
+            {item.waiting && <Zap size={10} className="text-claude shrink-0" />}
+            {!open && <CheckCircle2 size={10} className="text-emerald-400/70 shrink-0" />}
+          </div>
+          <p className="text-[11px] text-surface-300 mt-0.5 line-clamp-2">{item.title}</p>
+          <div className="flex items-center gap-1.5 mt-1 text-[10px] text-surface-600">
+            <span>{item.kind === 'blocker' ? t('home.kindBlocker') : t('home.kindRequest')}</span>
+            {item.createdAt && <span>· {timeAgo(item.createdAt)}</span>}
+          </div>
+        </div>
+      </div>
+    </button>
+  );
+}
+
+/**
+ * The Home page: everything waiting on you, from anywhere.
+ *
+ * Two kinds of thing land here. A **blocker** is a question from a task this app
+ * is running, answered by picking from what the agent offered — reusing
+ * `BlockerPanel`, the same control the task modal shows. A **request** is a
+ * question from an agent outside this app, answered by talking to it.
+ *
+ * Both are one list because "what needs me" is one question. Whether the asker is
+ * a board task or a launchd job is a detail of the reply path, not a reason to
+ * make someone check two screens.
+ */
+export default function HomeView({ onOpenAgents }) {
+  const { t } = useTranslation();
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedKey, setSelectedKey] = useState(null);
+  const [error, setError] = useState(null);
+
+  const load = useCallback(async () => {
+    try {
+      const rows = await api.listInbox(true);
+      setItems(rows || []);
+      setError(null);
+    } catch (reason) {
+      setError(reason?.message || String(reason));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // Refetched rather than patched, unlike the Agents grid: an inbox item is a
+  // join across tasks, projects and blocker options, so there is no small payload
+  // that could patch a row correctly. These events are rare — a person asking a
+  // question — so the cost does not matter.
+  useEffect(() => {
+    if (!IS_TAURI) return undefined;
+    const offInbox = tauriListen('inbox:changed', () => load());
+    const offBlocker = tauriListen('blocker:raised', () => load());
+    return () => {
+      offInbox?.();
+      offBlocker?.();
+    };
+  }, [load]);
+
+  const openCount = useMemo(() => items.filter((i) => i.status === 'open').length, [items]);
+  const selected = useMemo(
+    () => items.find((i) => keyOf(i) === selectedKey) || null,
+    [items, selectedKey]
+  );
+
+  const answerBlocker = async (responses) => {
+    if (!selected) return;
+    try {
+      await api.answerBlocker(selected.id, responses);
+      setSelectedKey(null);
+      load();
+    } catch (reason) {
+      setError(reason?.message || String(reason));
+    }
+  };
+
+  if (!IS_TAURI) {
+    return <EmptyState icon={Inbox} title={t('home.title')} description={t('home.desktopOnly')} />;
+  }
+
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      <div className="flex items-center justify-between mb-4 shrink-0">
+        <div>
+          <h2 className="text-base font-semibold text-surface-100 flex items-center gap-2">
+            <Inbox size={15} className="text-claude" />
+            {t('home.title')}
+          </h2>
+          <p className="text-xs text-surface-500 mt-0.5">
+            {openCount > 0 ? t('home.subtitleOpen', { count: openCount }) : t('home.subtitleClear')}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={load}
+          title={t('home.refresh')}
+          className="p-1.5 rounded-lg text-surface-500 hover:text-surface-200 hover:bg-surface-800"
+        >
+          <RefreshCw size={13} />
+        </button>
+      </div>
+
+      {error && (
+        <div className="mb-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-400 shrink-0">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="text-sm text-surface-500">{t('home.loading')}</div>
+      ) : items.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-surface-700/60 py-10">
+          <EmptyState
+            icon={CheckCircle2}
+            title={t('home.empty.title')}
+            description={t('home.empty.hint')}
+          />
+          {onOpenAgents && (
+            <div className="text-center">
+              <button
+                type="button"
+                onClick={onOpenAgents}
+                className="text-xs text-claude hover:underline"
+              >
+                {t('home.empty.cta')}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex gap-4">
+          <div className={`min-h-0 overflow-y-auto space-y-2 pr-1 ${selected ? 'w-2/5 shrink-0' : 'flex-1'}`}>
+            {items.map((item) => (
+              <InboxRow
+                key={keyOf(item)}
+                item={item}
+                selected={keyOf(item) === selectedKey}
+                onSelect={(next) =>
+                  setSelectedKey((cur) => (cur === keyOf(next) ? null : keyOf(next)))
+                }
+              />
+            ))}
+          </div>
+
+          <div className="flex-1 min-w-0 min-h-0 rounded-xl bg-surface-900 border border-surface-700/50 overflow-hidden">
+            {!selected ? (
+              <div className="h-full flex items-center justify-center">
+                <EmptyState
+                  icon={MessageSquare}
+                  title={t('home.pickOne')}
+                  description={t('home.pickOneHint')}
+                />
+              </div>
+            ) : selected.kind === 'request' ? (
+              <RequestChat item={selected} onChanged={load} />
+            ) : (
+              <div className="h-full overflow-y-auto p-4">
+                <div className="mb-3 text-[11px] text-surface-500">
+                  {selected.projectName}
+                  {selected.taskKey ? ` · ${selected.taskKey}` : ''}
+                </div>
+                {/* The task modal's control, reused: the answer shapes an agent can
+                    offer are the same wherever the question is read. */}
+                <BlockerPanel
+                  blocker={{
+                    id: selected.id,
+                    kind: selected.answerKind || 'free_text',
+                    header: selected.title,
+                    question: selected.preview,
+                    context: selected.context || '',
+                    status: selected.status,
+                    options: selected.options || [],
+                  }}
+                  onAnswer={answerBlocker}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

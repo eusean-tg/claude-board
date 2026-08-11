@@ -232,6 +232,32 @@ export const api = {
   // ─── Tauri-only: Claude Manager & extended features ───
   ...(IS_TAURI
     ? {
+        // External agents (Agents view). Desktop-only because the watches are
+        // child processes of this app; there is nothing for a browser to show.
+        listExtAgents: () => tauriCall('list_ext_agents'),
+        getExtAgent: (id) => tauriCall('get_ext_agent', { id: Number(id) }),
+        createExtAgent: (input) => tauriCall('create_ext_agent', { input }),
+        updateExtAgent: (id, input) => tauriCall('update_ext_agent', { id: Number(id), input }),
+        pauseExtAgent: (id) => tauriCall('pause_ext_agent', { id: Number(id) }),
+        resumeExtAgent: (id) => tauriCall('resume_ext_agent', { id: Number(id) }),
+        deleteExtAgent: (id) => tauriCall('delete_ext_agent', { id: Number(id) }),
+        getExtAgentLogs: (id, limit = 500, beforeId = null) =>
+          tauriCall('get_ext_agent_logs', { id: Number(id), limit, beforeId }),
+        clearExtAgentLogs: (id) => tauriCall('clear_ext_agent_logs', { id: Number(id) }),
+
+        // Attention inbox (Home).
+        listInbox: (includeAnswered = true) => tauriCall('list_inbox', { includeAnswered }),
+        inboxCount: () => tauriCall('inbox_count'),
+        getAgentRequest: (id) => tauriCall('get_agent_request', { id: Number(id) }),
+        createAgentRequest: (agentId, agentName, title, body) =>
+          tauriCall('create_agent_request', { agentId, agentName, title, body }),
+        replyAgentRequest: (requestId, body) =>
+          tauriCall('reply_agent_request', { requestId: Number(requestId), body }),
+        closeAgentRequest: (requestId) =>
+          tauriCall('close_agent_request', { requestId: Number(requestId) }),
+        deleteAgentRequest: (requestId) =>
+          tauriCall('delete_agent_request', { requestId: Number(requestId) }),
+
         getProjectGroups: () => tauriCall('get_project_groups'),
         reorderQueue: (projectId, taskIds) => tauriCall('reorder_queue', { projectId, taskIds }),
         reorderTasks: (taskIds) => tauriCall('reorder_tasks', { taskIds }),
