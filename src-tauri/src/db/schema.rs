@@ -46,7 +46,7 @@ pub fn create_tables(conn: &Connection) {
             started_at DATETIME, completed_at DATETIME,
             work_duration_ms INTEGER DEFAULT 0, last_resumed_at DATETIME,
             commits TEXT DEFAULT '[]', pr_url TEXT, diff_stat TEXT,
-            role_id INTEGER, task_key TEXT DEFAULT '', primary_root_id INTEGER,
+            role_id INTEGER, agent_id INTEGER, task_key TEXT DEFAULT '', primary_root_id INTEGER,
             created_at DATETIME DEFAULT (datetime('now','localtime')),
             updated_at DATETIME DEFAULT (datetime('now','localtime')),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -481,6 +481,7 @@ pub fn create_tables(conn: &Connection) {
     .expect("Failed to create tables");
 
     ext_agent_tables(conn);
+    flow_agent_tables(conn);
 
     // Indexes
     let indexes = [
@@ -684,6 +685,40 @@ fn ext_agent_tables(conn: &Connection) {
     }
 }
 
+fn flow_agent_tables(conn: &Connection) {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS flow_agents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            color TEXT NOT NULL DEFAULT '#6B7280',
+            avatar_seed TEXT NOT NULL DEFAULT '',
+            prompt TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT 'sonnet',
+            thinking_effort TEXT NOT NULL DEFAULT 'medium',
+            permission_mode TEXT NOT NULL DEFAULT 'inherit',
+            allowed_tools TEXT NOT NULL DEFAULT '',
+            skills TEXT NOT NULL DEFAULT '[]',
+            mcp_servers TEXT NOT NULL DEFAULT '{}',
+            memory TEXT NOT NULL DEFAULT '',
+            memory_updated_at DATETIME,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_agents_global_name
+            ON flow_agents(name COLLATE NOCASE) WHERE project_id IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_agents_project_name
+            ON flow_agents(project_id, name COLLATE NOCASE) WHERE project_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_flow_agents_project
+            ON flow_agents(project_id, name COLLATE NOCASE);
+        ",
+    )
+    .expect("Failed to create flow agent tables");
+}
+
 fn col_exists(conn: &Connection, table: &str, col: &str) -> bool {
     let sql = format!("PRAGMA table_info({})", table);
     let mut stmt = match conn.prepare(&sql) {
@@ -874,6 +909,11 @@ pub fn run_migrations(conn: &Connection) {
             "tasks",
             "role_id",
             "ALTER TABLE tasks ADD COLUMN role_id INTEGER",
+        ),
+        (
+            "tasks",
+            "agent_id",
+            "ALTER TABLE tasks ADD COLUMN agent_id INTEGER",
         ),
         (
             "tasks",
@@ -1154,7 +1194,7 @@ pub fn run_migrations(conn: &Connection) {
                         started_at DATETIME, completed_at DATETIME,
                         work_duration_ms INTEGER DEFAULT 0, last_resumed_at DATETIME,
                         commits TEXT DEFAULT '[]', pr_url TEXT, diff_stat TEXT,
-                        role_id INTEGER, task_key TEXT DEFAULT '',
+                        role_id INTEGER, agent_id INTEGER, task_key TEXT DEFAULT '',
                         created_at DATETIME DEFAULT (datetime('now','localtime')),
                         updated_at DATETIME DEFAULT (datetime('now','localtime')),
                         test_report TEXT, depends_on INTEGER, retry_count INTEGER DEFAULT 0,
@@ -1172,7 +1212,7 @@ pub fn run_migrations(conn: &Connection) {
                         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                         total_cost, num_turns, rate_limit_hits, revision_count, model_used,
                         started_at, completed_at, work_duration_ms, last_resumed_at,
-                        commits, pr_url, diff_stat, role_id, task_key,
+                        commits, pr_url, diff_stat, role_id, agent_id, task_key,
                         created_at, updated_at,
                         test_report, depends_on, retry_count,
                         context_summary, parent_task_id, awaiting_subtasks,
@@ -1344,6 +1384,7 @@ pub fn run_migrations(conn: &Connection) {
     // Agents view and attention inbox. Same call as create_tables makes, so an
     // upgraded database ends up with exactly the fresh-install shape.
     ext_agent_tables(conn);
+    flow_agent_tables(conn);
 }
 
 /// Cuts the `CHECK(status IN (...))` clause out of a `CREATE TABLE` statement,

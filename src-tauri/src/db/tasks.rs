@@ -36,6 +36,7 @@ pub struct Task {
     pub pr_url: Option<String>,
     pub diff_stat: Option<String>,
     pub role_id: Option<i64>,
+    pub agent_id: Option<i64>,
     pub task_key: Option<String>,
     pub primary_root_id: Option<i64>,
     pub test_report: Option<String>,
@@ -126,6 +127,7 @@ pub fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<Task> {
         pr_url: row.get("pr_url")?,
         diff_stat: row.get("diff_stat")?,
         role_id: row.get("role_id")?,
+        agent_id: row.get("agent_id").ok().flatten(),
         task_key: row.get("task_key")?,
         primary_root_id: row.get("primary_root_id").ok().flatten(),
         test_report: row.get("test_report")?,
@@ -449,6 +451,16 @@ pub fn set_agent_name(db: &DbPool, id: i64, name: &str) {
         params![name, id],
     )
     .ok();
+}
+
+pub fn set_flow_agent(db: &DbPool, id: i64, agent_id: Option<i64>) {
+    let conn = db.lock();
+    if let Err(error) = conn.execute(
+        "UPDATE tasks SET agent_id=?1,updated_at=datetime('now','localtime') WHERE id=?2",
+        params![agent_id, id],
+    ) {
+        log::error!("set_flow_agent: {error}");
+    }
 }
 
 pub fn delete(db: &DbPool, id: i64) {

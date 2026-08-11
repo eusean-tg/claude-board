@@ -9,6 +9,7 @@ pub mod custom_models;
 pub mod dependencies;
 pub mod discussion;
 pub mod ext_agents;
+pub mod flow_agents;
 pub mod git_resources;
 pub mod model_catalog;
 pub mod orchestrator;
