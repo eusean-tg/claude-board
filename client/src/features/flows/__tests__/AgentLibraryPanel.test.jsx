@@ -145,4 +145,32 @@ describe('AgentLibraryPanel', () => {
     expect(screen.getByLabelText(/description/i)).toHaveValue('Reviews code');
     expect(screen.getByLabelText(/model/i)).toHaveValue('opus');
   });
+
+  it('always opens New when optional discovery APIs are missing', async () => {
+    const custom = api.listCustomSkills;
+    const servers = api.listMcpServers;
+    const agents = api.listAgents;
+    api.listCustomSkills = undefined;
+    api.listMcpServers = undefined;
+    api.listAgents = undefined;
+    render(<AgentLibraryPanel projectId={7} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /new flow agent/i }));
+    expect(screen.getByLabelText(/^name$/i)).toBeInTheDocument();
+    api.listCustomSkills = custom;
+    api.listMcpServers = servers;
+    api.listAgents = agents;
+  });
+
+  it('normalizes malformed discovery responses to empty lists', async () => {
+    api.listFlowAgents.mockResolvedValue({ error: 'not an array' });
+    api.listCustomSkills.mockResolvedValue(null);
+    api.listMcpServers.mockResolvedValue({});
+    api.listAgents.mockResolvedValue('bad');
+    render(<AgentLibraryPanel projectId={7} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /new flow agent/i }));
+    expect(screen.getByLabelText(/^name$/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/import from claude manager/i)).not.toBeInTheDocument();
+  });
 });

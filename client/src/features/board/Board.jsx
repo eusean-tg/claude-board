@@ -16,6 +16,7 @@ import {
   FileText,
   Inbox,
   Activity,
+  Waypoints,
 } from 'lucide-react';
 import Column from './Column';
 import ListView from './ListView';
@@ -44,6 +45,7 @@ const ProjectTerminal = lazyWithRetry(() => import('../terminal/ProjectTerminal'
 // project the board is where you already are, not because they are scoped to it.
 const HomeView = lazyWithRetry(() => import('../home/HomeView'), 'home');
 const AgentsView = lazyWithRetry(() => import('../agents/AgentsView'), 'agents');
+const FlowsView = lazyWithRetry(() => import('../flows/FlowsView'), 'flows');
 import { useTranslation } from '../../i18n/I18nProvider';
 import { parseTags } from './TagBadge';
 import { api } from '../../lib/api';
@@ -55,6 +57,7 @@ const VIEWS = [
   { id: 'list', labelKey: 'board.list', icon: List },
   { id: 'pipeline', labelKey: 'board.pipeline', icon: GitBranch },
   { id: 'orchestration', labelKey: 'board.orchestration', icon: Workflow },
+  { id: 'flows', labelKey: 'board.flows', icon: Waypoints },
   { id: 'analytics', labelKey: 'board.analytics', icon: TrendingUp },
   { id: 'roadmap', labelKey: 'board.roadmap', icon: Map },
   { id: 'artifacts', labelKey: 'board.artifacts', icon: FileText },
@@ -500,6 +503,16 @@ export default function Board({
                   onStatusChange={onStatusChange}
                   onViewDetail={onViewDetail}
                 />
+              </div>
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {viewMode === 'flows' && (
+          <ErrorBoundary>
+            <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-surface-500">Loading flows...</div>}>
+              <div className="min-h-0 flex-1 overflow-hidden px-4 pb-4">
+                <FlowsView projectId={projectId} tasks={tasks} onViewDetail={onViewDetail} />
               </div>
             </Suspense>
           </ErrorBoundary>

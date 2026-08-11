@@ -271,17 +271,20 @@ export default function AgentLibraryPanel({ projectId, promotedAgentId, onPromot
   const { models } = useModels();
 
   const reload = useCallback(async () => {
-    setAgents((await api.listFlowAgents(projectId)) || []);
+    const next = await api.listFlowAgents(projectId);
+    setAgents(Array.isArray(next) ? next : []);
   }, [projectId]);
 
   useEffect(() => {
     let active = true;
-    Promise.all([reload(), api.listCustomSkills(), api.listMcpServers(), api.listAgents()])
+    const optional = (name) =>
+      typeof api[name] === 'function' ? Promise.resolve().then(() => api[name]()).catch(() => []) : Promise.resolve([]);
+    Promise.all([reload(), optional('listCustomSkills'), optional('listMcpServers'), optional('listAgents')])
       .then(([, nextSkills, nextServers, nextImports]) => {
         if (!active) return;
-        setSkills(nextSkills || []);
-        setMcpServers(nextServers || []);
-        setImportableAgents(nextImports || []);
+        setSkills(Array.isArray(nextSkills) ? nextSkills : []);
+        setMcpServers(Array.isArray(nextServers) ? nextServers : []);
+        setImportableAgents(Array.isArray(nextImports) ? nextImports : []);
         setLoading(false);
       })
       .catch((cause) => {

@@ -88,9 +88,25 @@ pub fn list_flow_runs(project_id: i64) -> Vec<flow_db::FlowRun> {
 pub fn get_flow_run(id: i64) -> Result<serde_json::Value, String> {
     let db = db::get_db();
     let run = flow_db::get_run(&db, id).ok_or("Flow run not found")?;
+    let nodes: Vec<_> = flow_db::run_nodes(&db, id)
+        .into_iter()
+        .map(|node| {
+            let task = db::tasks::get_for_ui(&db, node.task_id);
+            serde_json::json!({
+                "runId": node.run_id,
+                "nodeId": node.node_id,
+                "taskId": node.task_id,
+                "agentId": node.agent_id,
+                "kind": node.kind,
+                "status": task.as_ref().and_then(|task| task.status.as_deref()).unwrap_or("backlog"),
+                "isRunning": crate::claude::runner::is_running(node.task_id)
+                    || crate::claude::runner::is_starting(node.task_id),
+            })
+        })
+        .collect();
     Ok(serde_json::json!({
         "run": run,
-        "nodes": flow_db::run_nodes(&db, id),
+        "nodes": nodes,
     }))
 }
 

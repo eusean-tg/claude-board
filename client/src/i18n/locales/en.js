@@ -581,6 +581,7 @@ export default {
   // ─── Pipeline ───
   'board.pipeline': 'Pipeline',
   'board.orchestration': 'Orchestration',
+  'board.flows': 'Flows',
   'taskModal.dependencies': 'Dependencies',
   'taskModal.addDependency': 'Add dependency...',
   'taskModal.blocks': 'blocks',

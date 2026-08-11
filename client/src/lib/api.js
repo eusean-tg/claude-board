@@ -183,6 +183,10 @@ export const api = {
   listCustomSkills: () => (IS_TAURI ? tauriCall('list_custom_skills') : Promise.resolve([])),
   listMcpServers: () => (IS_TAURI ? tauriCall('list_mcp_servers') : Promise.resolve([])),
   listAgents: () => (IS_TAURI ? tauriCall('list_agents') : Promise.resolve([])),
+  listFlows: (projectId) =>
+    IS_TAURI ? tauriCall('list_flows', { projectId: Number(projectId) }) : Promise.resolve([]),
+  listFlowRuns: (projectId) =>
+    IS_TAURI ? tauriCall('list_flow_runs', { projectId: Number(projectId) }) : Promise.resolve([]),
 
   // ─── Webhooks ───
   getWebhooks: (projectId) => call('get_webhooks', 'GET', `/api/projects/${projectId}/webhooks`, { projectId }),
