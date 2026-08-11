@@ -426,6 +426,8 @@ pub fn run() {
             commands::planning::approve_plan,
             commands::planning::cancel_planning,
             commands::planning::get_planning_status,
+            commands::planning::start_flow_planning,
+            commands::planning::approve_flow_plan,
             // Claude Manager
             commands::claude_manager::get_auth_info,
             commands::claude_manager::list_mcp_servers,

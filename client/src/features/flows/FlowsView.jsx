@@ -5,6 +5,7 @@ import AgentLibraryPanel from './AgentLibraryPanel';
 import FlowCanvas from './FlowCanvas';
 import FlowPropertiesPanel from './FlowPropertiesPanel';
 import FlowRunOverlay from './FlowRunOverlay';
+import PromptToFlowPanel from './PromptToFlowPanel';
 import { layoutGraph, validateGraph } from './lib/flowGraph';
 
 const EMPTY = { nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } };
@@ -22,6 +23,8 @@ export default function FlowsView({ projectId, tasks = [], onViewDetail }) {
   const [run, setRun] = useState(null);
   const [runNodes, setRunNodes] = useState([]);
   const [message, setMessage] = useState('');
+  const [showPrompt, setShowPrompt] = useState(false);
+  const [proposal, setProposal] = useState(null);
   const desktop = typeof api.saveFlow === 'function';
 
   const reload = useCallback(async () => {
@@ -52,6 +55,10 @@ export default function FlowsView({ projectId, tasks = [], onViewDetail }) {
   const validation = useMemo(() => validateGraph(graph), [graph]);
   const save = async () => {
     if (!name.trim()) return setMessage('Give this flow a name before saving.');
+    if (proposal) {
+      const result = await api.approveFlowPlan(projectId, { ...proposal, name: name.trim(), description, graph }, false);
+      setProposal(null); selectFlow(result.flow); setMessage('Generated flow saved.'); await reload(); return;
+    }
     const remote = await api.validateFlow(projectId, graph);
     if (remote.errors?.length) return setMessage(remote.errors.join(' · '));
     const saved = await api.saveFlow(selectedId, { projectId, name: name.trim(), description: description.trim(), graph });
@@ -66,6 +73,15 @@ export default function FlowsView({ projectId, tasks = [], onViewDetail }) {
     const next = await api.startFlowRun(selectedId); setRun(next); setMessage('Flow is running.');
   };
   const stop = async () => { if (run) setRun(await api.stopFlowRun(run.id)); };
+  const useProposal = async (next, startNow) => {
+    if (startNow) {
+      const result = await api.approveFlowPlan(projectId, next, true);
+      setShowPrompt(false); setProposal(null); selectFlow(result.flow); setRun(result.run); await reload(); return;
+    }
+    setProposal(next); setSelectedId(null); setName(next.name); setDescription(next.description || ''); setGraph(next.graph);
+    setAgents((current) => [...current, ...next.agents.filter((agent) => agent.tempId < 0).map((agent) => ({ ...agent, id: agent.tempId, thinkingEffort: agent.thinkingEffort || 'medium' }))]);
+    setShowPrompt(false); setMessage('Draft loaded. Edit it, then save when ready.');
+  };
   const openTask = (taskId) => {
     const task = tasks.find((item) => item.id === taskId);
     if (task) onViewDetail?.(task);
@@ -75,7 +91,7 @@ export default function FlowsView({ projectId, tasks = [], onViewDetail }) {
     <div className="relative flex h-full min-h-0 overflow-hidden rounded-xl border border-surface-800 bg-surface-950">
       <aside className="flex w-64 shrink-0 flex-col border-r border-surface-800 bg-surface-900/70">
         <div className="border-b border-surface-800 p-4">
-          <div className="flex items-center justify-between"><div><div className="text-[10px] uppercase tracking-[0.18em] text-claude">Orchestration desk</div><h2 className="mt-1 text-base font-semibold text-surface-100">Agent flows</h2></div><button aria-label="New flow" onClick={newFlow} className="rounded-lg bg-claude p-2 text-white hover:bg-claude-light"><Plus size={15} /></button></div>
+          <div className="flex items-center justify-between"><div><div className="text-[10px] uppercase tracking-[0.18em] text-claude">Orchestration desk</div><h2 className="mt-1 text-base font-semibold text-surface-100">Agent flows</h2></div><div className="flex gap-1"><button aria-label="Generate flow" title="Draft with Claude" onClick={() => setShowPrompt(true)} className="rounded-lg bg-violet-500/15 p-2 text-violet-300 hover:bg-violet-500/25"><WandSparkles size={15} /></button><button aria-label="New flow" onClick={newFlow} className="rounded-lg bg-claude p-2 text-white hover:bg-claude-light"><Plus size={15} /></button></div></div>
         </div>
         <div className="border-b border-surface-800 p-3">
           <div className="mb-2 text-[10px] uppercase tracking-widest text-surface-600">Saved flows</div>
@@ -113,6 +129,7 @@ export default function FlowsView({ projectId, tasks = [], onViewDetail }) {
       </aside>
 
       {showAgents && <div className="absolute inset-0 z-40 grid place-items-center bg-black/70 p-6 backdrop-blur-sm"><div className="max-h-[88vh] w-full max-w-3xl overflow-auto rounded-2xl border border-surface-700 bg-surface-900 p-5 shadow-2xl"><button onClick={() => { setShowAgents(false); reload(); }} className="mb-4 flex items-center gap-1 text-xs text-surface-400 hover:text-surface-100"><ChevronDown size={13} />Close operator library</button><AgentLibraryPanel projectId={projectId} /></div></div>}
+      {showPrompt && <PromptToFlowPanel projectId={projectId} onClose={() => setShowPrompt(false)} onUseProposal={useProposal} />}
       <FlowRunOverlay runId={run?.id} onNodes={setRunNodes} onRunChange={setRun} />
     </div>
   );

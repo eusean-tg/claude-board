@@ -277,6 +277,10 @@ export const api = {
           tauriCall('list_flow_runs', { projectId: Number(projectId) }),
         getFlowRun: (id) => tauriCall('get_flow_run', { id: Number(id) }),
         stopFlowRun: (id) => tauriCall('stop_flow_run', { id: Number(id) }),
+        startFlowPlanning: (projectId, request, model = 'sonnet') =>
+          tauriCall('start_flow_planning', { projectId: Number(projectId), request, model }),
+        approveFlowPlan: (projectId, proposal, startNow = false) =>
+          tauriCall('approve_flow_plan', { projectId: Number(projectId), proposal, startNow }),
 
         // Attention inbox (Home).
         listInbox: (includeAnswered = true) => tauriCall('list_inbox', { includeAnswered }),

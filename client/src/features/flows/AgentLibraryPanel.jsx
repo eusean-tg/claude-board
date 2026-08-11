@@ -216,15 +216,20 @@ function AgentForm({ draft, setDraft, skills, mcpServers, importableAgents, mode
         )}
       </div>
 
-      <Field label="Persistent memory">
+      <div>
+        <div className="mb-1 flex items-center justify-between text-xs text-surface-400">
+          <label htmlFor="flow-agent-memory">Persistent memory</label>
+          {draft.memory && <button type="button" onClick={() => setDraft((current) => ({ ...current, memory: '' }))} className="text-[10px] text-surface-500 hover:text-red-400">Clear memory</button>}
+        </div>
         <textarea
+          id="flow-agent-memory"
           className={`${inputClass} resize-y`}
           rows={4}
           value={draft.memory}
           placeholder="Facts and preferences this agent should retain across runs"
           onChange={(event) => setDraft((current) => ({ ...current, memory: event.target.value }))}
         />
-      </Field>
+      </div>
 
       <div>
         <div className="text-xs text-surface-400 mb-2">Color</div>

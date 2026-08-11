@@ -113,6 +113,18 @@ describe('AgentLibraryPanel', () => {
     );
   });
 
+  it('clears memory without losing the rest of the agent settings', async () => {
+    api.listFlowAgents.mockResolvedValue([existing]);
+    render(<AgentLibraryPanel projectId={7} />);
+    fireEvent.click(await screen.findByRole('button', { name: /edit builder/i }));
+    fireEvent.click(screen.getByRole('button', { name: /clear memory/i }));
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => expect(api.updateFlowAgent).toHaveBeenCalledWith(4, expect.objectContaining({
+      name: 'Builder', model: 'sonnet', memory: '',
+    })));
+  });
+
   it('preserves a shared agent scope when editing from a project', async () => {
     api.listFlowAgents.mockResolvedValue([{ ...existing, projectId: null, name: 'Shared builder' }]);
     render(<AgentLibraryPanel projectId={7} />);
