@@ -67,6 +67,7 @@ pub(crate) fn router() -> Router {
         .route("/api/tasks/{id}/revisions", get(task_revisions))
         .route("/api/tasks/{id}/roots", get(task_reference_roots))
         .route("/api/tasks/{id}/target-roots", get(task_target_roots))
+        .route("/api/tasks/{id}/review", post(submit_review))
         // Blockers
         .route("/api/tasks/{id}/blockers", post(raise_blocker))
         .route("/api/tasks/{id}/blockers/open", get(open_blocker))
@@ -83,6 +84,12 @@ pub(crate) fn router() -> Router {
         .route("/api/auth/status", get(auth_status))
         // Settings
         .route("/api/settings", get(get_settings).put(update_settings))
+        // Agent inbox: how anything outside this app reaches the user.
+        .route("/api/agents/ask", post(agent_ask))
+        .route("/api/agents/pending", get(agent_pending))
+        .route("/api/agents/requests/{id}", get(agent_request_state))
+        .route("/api/agents/requests/{id}/say", post(agent_say))
+        .route("/api/agents/requests/{id}/close", post(agent_close))
         .layer(CorsLayer::permissive())
 }
 
@@ -369,6 +376,28 @@ async fn change_status(Path(id): Path<i64>, Json(body): Json<StatusBody>) -> imp
             };
             (code, Json(serde_json::json!({"error": e}))).into_response()
         }
+    }
+}
+
+async fn submit_review(
+    Path(id): Path<i64>,
+    Json(body): Json<crate::services::flows::ReviewSubmission>,
+) -> impl IntoResponse {
+    let Some(app) = crate::app_handle() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "App is still starting"})),
+        )
+            .into_response();
+    };
+    let port = crate::config::load_from_handle(&app).port;
+    match crate::services::flows::submit_review(&db::get_db(), &app, id, &body, port) {
+        Ok(outcome) => Json(to_json(&outcome)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response(),
     }
 }
 
@@ -800,6 +829,257 @@ async fn open_blocker(Path(task_id): Path<i64>) -> impl IntoResponse {
         Some(b) => Json(to_json(&b)).into_response(),
         None => Json(serde_json::Value::Null).into_response(),
     }
+}
+
+// ─── Agent inbox ────────────────────────────────────────────────────────────
+//
+// The reach-the-user path for anything that is not a task this app is running: a
+// launchd job, a headless `claude -p`, a script watching a deployment. One POST
+// asks a question and blocks until it is answered, so a caller needs no client
+// library and no polling loop:
+//
+//   curl -sS -X POST localhost:4000/api/agents/ask \
+//     -H 'content-type: application/json' \
+//     -d '{"agent":"canary","question":"Retry or roll back?"}'
+//
+// Loopback and unauthenticated, like every other route here — see the module
+// header. The server binds 127.0.0.1, so reaching it already means running as
+// this user on this machine.
+
+use crate::db::agent_requests;
+
+#[derive(serde::Deserialize)]
+struct AgentAskBody {
+    /// Display name for the inbox. Free text: an unregistered caller still gets
+    /// to say who it is.
+    agent: Option<String>,
+    /// Links the question to a registered agent when the caller knows its id.
+    #[serde(rename = "agentId")]
+    agent_id: Option<i64>,
+    title: Option<String>,
+    question: String,
+    /// Seconds to hold the request open. Clamped by the service.
+    #[serde(rename = "waitSeconds")]
+    wait_seconds: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct AgentSayBody {
+    message: String,
+    /// Highest message id the caller has already seen, so a reply is not handed
+    /// back twice. Omitted means "everything so far is new to me".
+    #[serde(rename = "afterMessageId")]
+    after_message_id: Option<i64>,
+    #[serde(rename = "waitSeconds")]
+    wait_seconds: Option<u64>,
+    /// False to post and return immediately instead of waiting for a reply.
+    wait: Option<bool>,
+}
+
+/// What a caller gets back: the reply if one came, and always the request id so
+/// it can follow up on the same thread.
+fn reply_json(
+    request_id: i64,
+    replies: Option<&Vec<agent_requests::RequestMessage>>,
+) -> serde_json::Value {
+    match replies {
+        Some(msgs) => serde_json::json!({
+            "requestId": request_id,
+            "answered": true,
+            "reply": msgs.iter().map(|m| m.body.as_str()).collect::<Vec<_>>().join("\n\n"),
+            "messages": msgs.iter().map(|m| serde_json::json!({
+                "id": m.id,
+                "role": m.role,
+                "body": m.body,
+                "createdAt": m.created_at,
+            })).collect::<Vec<_>>(),
+        }),
+        // 200, not an error: a deadline is a normal outcome the caller should read
+        // and act on, not a transport failure to retry. The question stays in the
+        // inbox either way.
+        None => serde_json::json!({ "requestId": request_id, "answered": false }),
+    }
+}
+
+fn notify_inbox_changed(request_id: i64, agent_name: &str, question: &str) {
+    if let Some(app) = crate::app_handle() {
+        use tauri::Emitter;
+        app.emit(
+            "inbox:changed",
+            &serde_json::json!({ "requestId": request_id }),
+        )
+        .ok();
+        super::notification::notify_agent_needs_help(&app, agent_name, question);
+    }
+}
+
+/// Asks the user something and waits for the answer.
+async fn agent_ask(Json(body): Json<AgentAskBody>) -> impl IntoResponse {
+    let db = db::get_db();
+    let agent_name = body
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent")
+        .to_string();
+    let title = body.title.clone().unwrap_or_default();
+
+    let request_id =
+        match agent_requests::open(&db, body.agent_id, &agent_name, &title, &body.question) {
+            Ok(id) => id,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+
+    notify_inbox_changed(request_id, &agent_name, &body.question);
+
+    let replies = super::agent_inbox::wait_for_reply(
+        &db,
+        request_id,
+        0,
+        super::agent_inbox::wait_duration(body.wait_seconds),
+    )
+    .await;
+    Json(reply_json(request_id, replies.as_ref())).into_response()
+}
+
+/// Adds a turn to an existing conversation, optionally waiting for the response.
+async fn agent_say(Path(id): Path<i64>, Json(body): Json<AgentSayBody>) -> impl IntoResponse {
+    let db = db::get_db();
+    if let Err(e) = agent_requests::add_message(&db, id, agent_requests::ROLE_AGENT, &body.message)
+    {
+        let code = match e {
+            crate::error::AppError::NotFound(_) => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        return (code, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+
+    let agent_name = agent_requests::get(&db, id)
+        .map(|r| r.agent_name)
+        .unwrap_or_else(|| "agent".into());
+    notify_inbox_changed(id, &agent_name, &body.message);
+
+    if body.wait == Some(false) {
+        return Json(serde_json::json!({ "requestId": id, "answered": false })).into_response();
+    }
+
+    // The cursor defaults to "everything so far is new": a caller that omits it is
+    // asking for whatever the user says next, and its own turn is not a user turn
+    // so it cannot be returned by mistake.
+    let after = body.after_message_id.unwrap_or(0);
+    let replies = super::agent_inbox::wait_for_reply(
+        &db,
+        id,
+        after,
+        super::agent_inbox::wait_duration(body.wait_seconds),
+    )
+    .await;
+    Json(reply_json(id, replies.as_ref())).into_response()
+}
+
+/// What the user has asked this agent and is waiting on it for.
+///
+/// The inbound half of the conversation. An agent calls this at the start of a
+/// cycle, acts on anything it finds, and answers with `/say`. Cheap and empty
+/// almost always, so it costs a polling agent nothing to check:
+///
+///   curl -sS 'localhost:4000/api/agents/pending?agent=canary-remediator'
+///
+/// Keyed by name, so an agent needs to know only what it is called — not its row
+/// id, and not whether it has been registered in the board at all.
+async fn agent_pending(
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(agent) = params
+        .get("agent")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "agent query parameter is required" })),
+        )
+            .into_response();
+    };
+    let pending = agent_requests::pending_for_agent(&db::get_db(), agent);
+    Json(serde_json::json!({
+        "agent": agent,
+        "count": pending.len(),
+        "requests": pending.iter().map(|r| serde_json::json!({
+            "requestId": r.id,
+            "title": r.title,
+            // The full thread: a follow-up needs what was already said to make sense.
+            "messages": r.messages.iter().map(|m| serde_json::json!({
+                "id": m.id,
+                "role": m.role,
+                "body": m.body,
+                "createdAt": m.created_at,
+            })).collect::<Vec<_>>(),
+            // What to act on now, lifted out so a caller does not have to walk the
+            // thread to find the newest thing said to it.
+            "ask": r.messages.last().map(|m| m.body.clone()).unwrap_or_default(),
+        })).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+/// The whole conversation, for a caller that would rather poll than hold a
+/// request open — a cron job that checks back on its next run, say.
+async fn agent_request_state(Path(id): Path<i64>) -> impl IntoResponse {
+    match agent_requests::get(&db::get_db(), id) {
+        Some(req) => Json(serde_json::json!({
+            "id": req.id,
+            "agentId": req.agent_id,
+            "agent": req.agent_name,
+            "title": req.title,
+            "status": req.status,
+            "createdAt": req.created_at,
+            "lastActivityAt": req.last_activity_at,
+            "messages": req.messages.iter().map(|m| serde_json::json!({
+                "id": m.id,
+                "role": m.role,
+                "body": m.body,
+                "createdAt": m.created_at,
+            })).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "No such request" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Ends the exchange from the agent's side, so an answered question stops showing
+/// as something the user still has to deal with.
+async fn agent_close(Path(id): Path<i64>) -> impl IntoResponse {
+    let db = db::get_db();
+    if let Err(e) = agent_requests::close(&db, id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    // Release anything parked on it. Usually nobody is — the caller closing a
+    // request is normally the one that opened it — but a second process sharing
+    // the thread would otherwise wait out the safety-net re-check for an answer
+    // that is never coming.
+    super::agent_inbox::notify_replied(id);
+    if let Some(app) = crate::app_handle() {
+        use tauri::Emitter;
+        app.emit("inbox:changed", &serde_json::json!({ "requestId": id }))
+            .ok();
+    }
+    Json(serde_json::json!({ "requestId": id, "closed": true })).into_response()
 }
 
 #[cfg(test)]

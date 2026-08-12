@@ -1,6 +1,9 @@
 use serde_json::Value;
 use std::process::Stdio;
 
+use crate::claude::prompt::SkillSummary;
+use crate::db::flow_agents;
+
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
@@ -204,6 +207,37 @@ fn yaml_field(yaml: &str, key: &str) -> Option<String> {
         };
     }
     None
+}
+
+fn skill_summaries_from_dir(names: &[String], dir: &std::path::Path) -> Vec<SkillSummary> {
+    names
+        .iter()
+        .map(|name| {
+            let path = dir.join(format!("{}.md", name));
+            let description = flow_agents::is_safe_skill_name(name)
+                .then(|| std::fs::read_to_string(path).ok())
+                .flatten()
+                .map(|content| {
+                    let (front_matter, body) = split_front_matter(&content);
+                    yaml_field(front_matter, "description").unwrap_or_else(|| {
+                        body.lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty() && !line.starts_with('#'))
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                })
+                .unwrap_or_default();
+            SkillSummary {
+                name: name.clone(),
+                description,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn selected_skill_summaries(names: &[String]) -> Vec<SkillSummary> {
+    skill_summaries_from_dir(names, &dirs_home().join(".claude").join("skills"))
 }
 
 /// Build an agent entry from a `*.md` definition file, or `None` if unreadable.
@@ -1412,6 +1446,50 @@ mod tests {
         let fm = "\nmetadata:\n  name: nested\ndescription: top";
         assert_eq!(yaml_field(fm, "name"), None);
         assert_eq!(yaml_field(fm, "description").as_deref(), Some("top"));
+    }
+
+    #[test]
+    fn selected_skill_summaries_prefer_front_matter_and_fall_back_to_body() {
+        let dir =
+            std::env::temp_dir().join(format!("claude_board_skill_summary_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("review.md"),
+            "---\ndescription: Reviews risky changes.\n---\n# Review\nBody fallback.",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("release.md"),
+            "# Release\n\nShips a verified release safely.\nMore detail.",
+        )
+        .unwrap();
+
+        let summaries =
+            skill_summaries_from_dir(&["review".into(), "release".into(), "missing".into()], &dir);
+
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].name, "review");
+        assert_eq!(summaries[0].description, "Reviews risky changes.");
+        assert_eq!(summaries[1].description, "Ships a verified release safely.");
+        assert_eq!(summaries[2].name, "missing");
+        assert!(summaries[2].description.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn selected_skill_summaries_never_read_outside_the_skills_directory() {
+        let root =
+            std::env::temp_dir().join(format!("claude_board_skill_escape_{}", std::process::id()));
+        let dir = root.join("skills");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("private.md"), "Secret prompt material").unwrap();
+
+        let summaries = skill_summaries_from_dir(&["../private".into()], &dir);
+
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].description.is_empty());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

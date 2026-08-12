@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Bot, CircleStop, GitMerge, Loader2, Plus, Send, Settings2, Sparkles, User, X } from 'lucide-react';
 import MDEditor from '@uiw/react-md-editor';
 import { api } from '../../lib/api';
-import { getEffortOptionsForModel, getModelProvider, normalizeEffortForModel } from '../../lib/constants';
+import { getEffortOptionsForModel, normalizeEffortForModel } from '../../lib/constants';
 import { formatTokens } from '../../lib/formatters';
 import { IS_TAURI } from '../../lib/tauriEvents';
-import { getModelLabel, useModels } from '../../lib/useModels';
+import { getModelLabel, getModelProvider, useModels } from '../../lib/useModels';
 
 export default function ChatSidebar({ projectId, projectName, onClose }) {
   const { models } = useModels();

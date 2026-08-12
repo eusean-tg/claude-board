@@ -176,6 +176,18 @@ export const api = {
   updateRole: (id, data) => call('update_role', 'PUT', `/api/roles/${id}`, { id, ...data }, data),
   deleteRole: (id) => call('delete_role', 'DELETE', `/api/roles/${id}`, { id }),
 
+  // Browser development can render the Flow-agent library without access to
+  // Claude Manager's desktop filesystem. The Tauri block below overrides these.
+  listFlowAgents: (projectId) =>
+    IS_TAURI ? tauriCall('list_flow_agents', { projectId: Number(projectId) }) : Promise.resolve([]),
+  listCustomSkills: () => (IS_TAURI ? tauriCall('list_custom_skills') : Promise.resolve([])),
+  listMcpServers: () => (IS_TAURI ? tauriCall('list_mcp_servers') : Promise.resolve([])),
+  listAgents: () => (IS_TAURI ? tauriCall('list_agents') : Promise.resolve([])),
+  listFlows: (projectId) =>
+    IS_TAURI ? tauriCall('list_flows', { projectId: Number(projectId) }) : Promise.resolve([]),
+  listFlowRuns: (projectId) =>
+    IS_TAURI ? tauriCall('list_flow_runs', { projectId: Number(projectId) }) : Promise.resolve([]),
+
   // ─── Webhooks ───
   getWebhooks: (projectId) => call('get_webhooks', 'GET', `/api/projects/${projectId}/webhooks`, { projectId }),
   createWebhook: (projectId, data) =>
@@ -232,6 +244,57 @@ export const api = {
   // ─── Tauri-only: Claude Manager & extended features ───
   ...(IS_TAURI
     ? {
+        // External agents (Agents view). Desktop-only because the watches are
+        // child processes of this app; there is nothing for a browser to show.
+        listExtAgents: () => tauriCall('list_ext_agents'),
+        getExtAgent: (id) => tauriCall('get_ext_agent', { id: Number(id) }),
+        createExtAgent: (input) => tauriCall('create_ext_agent', { input }),
+        updateExtAgent: (id, input) => tauriCall('update_ext_agent', { id: Number(id), input }),
+        pauseExtAgent: (id) => tauriCall('pause_ext_agent', { id: Number(id) }),
+        resumeExtAgent: (id) => tauriCall('resume_ext_agent', { id: Number(id) }),
+        deleteExtAgent: (id) => tauriCall('delete_ext_agent', { id: Number(id) }),
+        getExtAgentLogs: (id, limit = 500, beforeId = null) =>
+          tauriCall('get_ext_agent_logs', { id: Number(id), limit, beforeId }),
+        clearExtAgentLogs: (id) => tauriCall('clear_ext_agent_logs', { id: Number(id) }),
+
+        // Executable personas used by Agent Flows. Distinct from the external
+        // process monitors above, which only observe agents running elsewhere.
+        listFlowAgents: (projectId) => tauriCall('list_flow_agents', { projectId: Number(projectId) }),
+        createFlowAgent: (input) => tauriCall('create_flow_agent', { input }),
+        updateFlowAgent: (id, input) => tauriCall('update_flow_agent', { id: Number(id), input }),
+        deleteFlowAgent: (id) => tauriCall('delete_flow_agent', { id: Number(id) }),
+        promoteRoleToAgent: (roleId, projectId) =>
+          tauriCall('promote_role_to_agent', { roleId: Number(roleId), projectId: Number(projectId) }),
+        listFlows: (projectId) => tauriCall('list_flows', { projectId: Number(projectId) }),
+        getFlow: (id) => tauriCall('get_flow', { id: Number(id) }),
+        saveFlow: (id, input) =>
+          tauriCall('save_flow', { id: id == null ? null : Number(id), input }),
+        deleteFlow: (id) => tauriCall('delete_flow', { id: Number(id) }),
+        validateFlow: (projectId, graph) =>
+          tauriCall('validate_flow', { projectId: Number(projectId), graph }),
+        startFlowRun: (flowId) => tauriCall('start_flow_run', { flowId: Number(flowId) }),
+        listFlowRuns: (projectId) =>
+          tauriCall('list_flow_runs', { projectId: Number(projectId) }),
+        getFlowRun: (id) => tauriCall('get_flow_run', { id: Number(id) }),
+        stopFlowRun: (id) => tauriCall('stop_flow_run', { id: Number(id) }),
+        startFlowPlanning: (projectId, request, model = 'sonnet') =>
+          tauriCall('start_flow_planning', { projectId: Number(projectId), request, model }),
+        approveFlowPlan: (projectId, proposal, startNow = false) =>
+          tauriCall('approve_flow_plan', { projectId: Number(projectId), proposal, startNow }),
+
+        // Attention inbox (Home).
+        listInbox: (includeAnswered = true) => tauriCall('list_inbox', { includeAnswered }),
+        inboxCount: () => tauriCall('inbox_count'),
+        getAgentRequest: (id) => tauriCall('get_agent_request', { id: Number(id) }),
+        createAgentRequest: (agentId, agentName, title, body) =>
+          tauriCall('create_agent_request', { agentId, agentName, title, body }),
+        replyAgentRequest: (requestId, body) =>
+          tauriCall('reply_agent_request', { requestId: Number(requestId), body }),
+        closeAgentRequest: (requestId) =>
+          tauriCall('close_agent_request', { requestId: Number(requestId) }),
+        deleteAgentRequest: (requestId) =>
+          tauriCall('delete_agent_request', { requestId: Number(requestId) }),
+
         getProjectGroups: () => tauriCall('get_project_groups'),
         reorderQueue: (projectId, taskIds) => tauriCall('reorder_queue', { projectId, taskIds }),
         reorderTasks: (taskIds) => tauriCall('reorder_tasks', { taskIds }),

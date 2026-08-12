@@ -3,11 +3,13 @@ import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 
 // Board pulls in the whole board surface; stub the leaves so this stays a wiring test.
 vi.mock('../../../lib/api', () => ({
-  api: { getGitHubIssues: vi.fn().mockResolvedValue([]) },
+  // inboxCount feeds the Home tab's count badge, which Board reads on mount.
+  api: { getGitHubIssues: vi.fn().mockResolvedValue([]), inboxCount: vi.fn().mockResolvedValue(0) },
   notifyError: vi.fn(),
 }));
 
-vi.mock('../../../lib/tauriEvents', () => ({ IS_TAURI: true }));
+// tauriListen: Board subscribes to inbox events to keep the Home count current.
+vi.mock('../../../lib/tauriEvents', () => ({ IS_TAURI: true, tauriListen: () => () => {} }));
 
 vi.mock('../../../i18n/I18nProvider', () => ({
   useTranslation: () => ({ t: (k) => k }),

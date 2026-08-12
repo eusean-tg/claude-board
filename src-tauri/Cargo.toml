@@ -38,6 +38,9 @@ tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 regex-lite = "0.1"
 urlencoding = "2"
+# Splits a watched agent's command into argv without a shell, so killing the
+# watcher kills the thing it started (see services::agent_watch).
+shell-words = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"

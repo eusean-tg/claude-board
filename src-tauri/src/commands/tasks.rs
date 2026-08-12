@@ -928,6 +928,16 @@ pub fn request_changes(
     mcp_port: u16,
 ) -> Result<tq::Task, String> {
     let db = db::get_db();
+    request_changes_inner(&db, &app, id, &feedback, mcp_port)
+}
+
+pub(crate) fn request_changes_inner(
+    db: &db::DbPool,
+    app: &AppHandle,
+    id: i64,
+    feedback: &str,
+    mcp_port: u16,
+) -> Result<tq::Task, String> {
     let task = tq::get_by_id(&db, id).ok_or("Task not found")?;
     let current = TaskStatus::from_str(task.status.as_deref().unwrap_or("backlog"))
         .unwrap_or(TaskStatus::Backlog);
@@ -942,21 +952,21 @@ pub fn request_changes(
     }
     // Stop any running process (auto-test) before restarting with revision
     if runner::is_running(id) {
-        runner::stop(id, &db, &app);
+        runner::stop(id, db, app);
     }
 
-    tq::increment_revision_count(&db, id);
-    let rev_num = tq::get_by_id(&db, id)
+    tq::increment_revision_count(db, id);
+    let rev_num = tq::get_by_id(db, id)
         .map(|t| t.revision_count.unwrap_or(1))
         .unwrap_or(1);
-    tq::add_revision(&db, id, rev_num, feedback.trim());
-    tq::update_status(&db, id, "in_progress");
-    let updated = tq::get_by_id(&db, id).ok_or("Task not found")?;
-    let project = pq::get_by_id(&db, task.project_id).ok_or("Project not found")?;
-    let task_working_dir = db::workspaces::task_working_dir(&db, &updated, &project);
+    tq::add_revision(db, id, rev_num, feedback.trim());
+    tq::update_status(db, id, "in_progress");
+    let updated = tq::get_by_id(db, id).ok_or("Task not found")?;
+    let project = pq::get_by_id(db, task.project_id).ok_or("Project not found")?;
+    let task_working_dir = db::workspaces::task_working_dir(db, &updated, &project);
     runner::start(&updated, app.clone(), &task_working_dir, &project, mcp_port);
     activity::add(
-        &db,
+        db,
         task.project_id,
         Some(id),
         "revision_requested",
@@ -964,7 +974,7 @@ pub fn request_changes(
         Some(&serde_json::json!({"feedback": feedback.trim()}).to_string()),
     );
     crate::services::notification::notify_revision_requested(
-        &app,
+        app,
         &crate::services::notification::TaskNotification::new(
             &task.title,
             task.task_key.as_deref(),
@@ -976,7 +986,7 @@ pub fn request_changes(
         &format!("Revision #{}: {}", rev_num, task.title),
         serde_json::json!({"taskId": id, "taskKey": task.task_key, "title": task.title, "revision": rev_num, "feedback": feedback.trim()}),
     );
-    let mut final_task = tq::get_for_ui(&db, id).ok_or("Task not found")?;
+    let mut final_task = tq::get_for_ui(db, id).ok_or("Task not found")?;
     final_task.is_running = runner::is_running(id) || runner::is_starting(id);
     app.emit("task:updated", &final_task).ok();
     Ok(final_task)

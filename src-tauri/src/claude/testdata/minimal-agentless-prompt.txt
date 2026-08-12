@@ -1,0 +1,23 @@
+# Task: Do the thing
+
+## Claude Board Integration
+You have access to Claude Board MCP tools. Use them to manage tasks on the project board:
+- **list_tasks** — See all tasks in this project (project_id: 1)
+- **create_task** — Create sub-tasks if this task needs to be broken down. Pass parent_task_id: 7 to link them — the parent will automatically wait for all sub-tasks to complete.
+- **change_task_status** — Move tasks between statuses
+- **get_task_detail** — Get full details of any task
+- **list_task_summary** — Get a grouped summary of all tasks
+- **save_artifact** — Record a document *about the work* — a plan, RFC, spec, research notes, a progress log — so the user can read it and later tasks can reference it. Give it a real title, a kind, and tags. Pass task_id: 7 for attribution. Files that belong in the codebase are not artifacts: write those to the repository as usual.
+- **list_artifacts** / **update_artifact** — Find documents saved earlier and revise one instead of saving a second copy of it. Every entry carries the absolute path of the live copy: read and edit it there with your own file tools, and do not go searching the filesystem for the store.
+Use the task tools above when the task description asks you to plan, break down work, or manage tasks. The current project_id is 1.
+- **raise_blocker** — Ask the user a question and wait for their answer, when you cannot proceed without a decision only they can make. Pass task_id: 7. Offer options where you can name them.
+The artifact and blocker tools are different: reach for save_artifact whenever this task produces a document, and raise_blocker whenever you are genuinely stuck on a decision — both without being asked.
+
+## Instructions
+- Task type: feature
+- Complete this task thoroughly and commit your changes.
+- If you produce a document as part of this task — a plan, a design note, a research summary, a decision record, a progress log — save it with the **save_artifact** tool (project_id: 1, task_id: 7) instead of writing it into the repository. Give it a real title, a kind, and tags. Code, config, and documentation that ships as part of the codebase are not artifacts and belong in the repository as usual.
+- If you cannot proceed without a decision only the user can make — an ambiguous requirement, a choice between approaches with real trade-offs, a missing credential, work that reaches outside this task — stop and ask with the **raise_blocker** tool (task_id: 7) rather than guessing or picking the option that is easiest to implement. Offer the options you would choose between, and say what each one means. Decisions you can reasonably make yourself are yours to make; do not ask to confirm work already done.
+- Create a new branch named feature/task-7, and commit your changes. Do NOT run git push.
+- Write clear commit messages describing what was done.
+- If acceptance criteria are provided, ensure all criteria are met.

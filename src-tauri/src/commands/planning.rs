@@ -856,3 +856,607 @@ fn find_json_in_text(text: &str) -> Option<ParsedPlan> {
 
     best
 }
+
+fn json_value_from_output(text: &str) -> Option<serde_json::Value> {
+    let re = regex_lite::Regex::new(r"```(?:json)?\s*\n?([\s\S]*?)```").ok()?;
+    for capture in re.captures_iter(text).collect::<Vec<_>>().into_iter().rev() {
+        if let Ok(value) = serde_json::from_str(capture[1].trim()) {
+            return Some(value);
+        }
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+        if let Some(result) = value.get("result").and_then(|item| item.as_str()) {
+            return json_value_from_output(result);
+        }
+        return Some(value);
+    }
+    let bytes = text.as_bytes();
+    for start in (0..bytes.len()).filter(|index| bytes[*index] == b'{') {
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for end in start..bytes.len() {
+            let byte = bytes[end];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if byte == b'"' {
+                in_string = true;
+            } else if byte == b'{' {
+                depth += 1;
+            } else if byte == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    if let Ok(value) = serde_json::from_str(&text[start..=end]) {
+                        return Some(value);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn flow_planning_prompt(
+    request: &str,
+    project: &pq::Project,
+    agents: &[db::flow_agents::FlowAgent],
+) -> String {
+    let roster = agents
+        .iter()
+        .map(|agent| {
+            format!(
+                "- id {}: {} — {} ({}/{}) skills={} MCP={}",
+                agent.id,
+                agent.name,
+                agent.description,
+                agent.model,
+                agent.thinking_effort,
+                agent.skills.join(", "),
+                agent.mcp_servers
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r##"Design an editable Agent Flow for this request:
+
+{request}
+
+Project: {name}
+Primary repository only: {working_dir}
+
+Existing Flow agents (reuse by numeric existingAgentId whenever suitable):
+{roster}
+
+Return exactly one JSON object, with no prose after it:
+```json
+{{
+  "name": "Flow name",
+  "description": "Outcome",
+  "agents": [
+    {{"key":"builder","existingAgentId":1}},
+    {{"key":"reviewer","name":"Reviewer","description":"Reviews changes","prompt":"Review the implementation","model":"sonnet","thinkingEffort":"high","color":"#8B5CF6"}}
+  ],
+  "nodes": [
+    {{"id":"build","kind":"work","agentRef":"builder","title":"Build it","description":"Self-contained instructions","taskType":"feature","acceptanceCriteria":"Observable proof","position":{{"x":80,"y":100}}}}
+  ],
+  "edges": [{{"from":"build","to":"review","condition":"on_success"}}]
+}}
+```
+Rules: node kind is work or review. Edge condition is always, on_success, on_failure, or on_any. The graph must be acyclic and have exactly one deliverable sink through always/on_success edges. Every agentRef must match an agents[].key. Reuse existing agents before proposing new ones. Include selected skill names and MCP server configuration only when needed. Approval saves an editable flow; it does not run unless the user separately requests start now."##,
+        request = request.trim(),
+        name = project.name,
+        working_dir = project.working_dir,
+        roster = roster
+    )
+}
+
+fn normalize_flow_proposal(
+    db: &db::DbPool,
+    project_id: i64,
+    value: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let object = value
+        .as_object()
+        .ok_or("Flow proposal must be a JSON object")?;
+    let raw_agents = object
+        .get("agents")
+        .and_then(|item| item.as_array())
+        .ok_or("Flow proposal needs agents")?;
+    let raw_nodes = object
+        .get("nodes")
+        .and_then(|item| item.as_array())
+        .ok_or("Flow proposal needs nodes")?;
+    let raw_edges = object
+        .get("edges")
+        .and_then(|item| item.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut refs = HashMap::<String, i64>::new();
+    let mut agents = Vec::new();
+    let mut next_temp = -1i64;
+    for raw in raw_agents {
+        let key = raw
+            .get("key")
+            .and_then(|item| item.as_str())
+            .ok_or("Every proposed agent needs a key")?
+            .trim();
+        if key.is_empty() || refs.contains_key(key) {
+            return Err(format!("Duplicate or empty agent reference: {key}"));
+        }
+        let existing = raw.get("existingAgentId").and_then(|item| item.as_i64());
+        let id = if let Some(id) = existing {
+            let agent = db::flow_agents::get(db, id)
+                .ok_or(format!("Existing Flow agent {id} was not found"))?;
+            if agent.project_id.is_some() && agent.project_id != Some(project_id) {
+                return Err(format!("Flow agent {id} is not available to this project"));
+            }
+            id
+        } else {
+            let id = next_temp;
+            next_temp -= 1;
+            id
+        };
+        refs.insert(key.to_string(), id);
+        let mut normalized = raw.clone();
+        normalized["tempId"] = serde_json::json!(id);
+        agents.push(normalized);
+    }
+    let mut nodes = Vec::new();
+    for raw in raw_nodes {
+        let agent_ref = raw
+            .get("agentRef")
+            .and_then(|item| item.as_str())
+            .ok_or("Every node needs agentRef")?;
+        let agent_id = *refs
+            .get(agent_ref)
+            .ok_or(format!("Unknown agentRef: {agent_ref}"))?;
+        nodes.push(serde_json::json!({
+            "id": raw.get("id").and_then(|item| item.as_str()).unwrap_or(""),
+            "kind": raw.get("kind").and_then(|item| item.as_str()).unwrap_or("work"),
+            "agentId": agent_id,
+            "title": raw.get("title").and_then(|item| item.as_str()).unwrap_or(""),
+            "description": raw.get("description").and_then(|item| item.as_str()).unwrap_or(""),
+            "taskType": raw.get("taskType").and_then(|item| item.as_str()).unwrap_or("feature"),
+            "acceptanceCriteria": raw.get("acceptanceCriteria").and_then(|item| item.as_str()).unwrap_or(""),
+            "model": raw.get("model").and_then(|item| item.as_str()).unwrap_or(""),
+            "thinkingEffort": raw.get("thinkingEffort").and_then(|item| item.as_str()).unwrap_or(""),
+            "position": raw.get("position").cloned().unwrap_or_else(|| serde_json::json!({}))
+        }));
+    }
+    let graph: db::flows::FlowGraph = serde_json::from_value(serde_json::json!({
+        "nodes": nodes, "edges": raw_edges, "viewport": {"x":0,"y":0,"zoom":1}
+    }))
+    .map_err(|error| error.to_string())?;
+    let validation = crate::services::flows::validate_graph(db, project_id, &graph);
+    // Negative IDs stand for proposed agents and are intentionally absent from DB.
+    let errors: Vec<_> = validation
+        .errors
+        .into_iter()
+        .filter(|error| !error.contains("missing or inaccessible Flow agent -"))
+        .collect();
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(serde_json::json!({
+        "name": object.get("name").and_then(|item| item.as_str()).unwrap_or("Generated flow"),
+        "description": object.get("description").and_then(|item| item.as_str()).unwrap_or(""),
+        "agents": agents,
+        "graph": graph,
+        "warnings": validation.warnings,
+    }))
+}
+
+#[tauri::command]
+pub fn start_flow_planning(
+    app: AppHandle,
+    project_id: i64,
+    request: String,
+    model: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let db = db::get_db();
+    let project = pq::get_by_id(&db, project_id).ok_or("Project not found")?;
+    if request.trim().is_empty() {
+        return Err("Describe the flow you want".into());
+    }
+    if ACTIVE_PLANS.lock().contains_key(&project_id) {
+        return Err("Planning already in progress".into());
+    }
+    let prompt = flow_planning_prompt(
+        &request,
+        &project,
+        &db::flow_agents::list_for_project(&db, project_id),
+    );
+    let plan_id = format!(
+        "flow-plan-{}-{}",
+        project_id,
+        chrono::Utc::now().timestamp_millis()
+    );
+    let result_id = plan_id.clone();
+    let working_dir = project.working_dir.clone();
+    let selected_model = model.unwrap_or_else(|| "sonnet".into());
+    app.emit(
+        "flow_plan:started",
+        serde_json::json!({"projectId":project_id,"planId":plan_id}),
+    )
+    .ok();
+    std::thread::spawn(move || {
+        app.emit("flow_plan:log", serde_json::json!({"projectId":project_id,"type":"system","message":"Inspecting the project and designing operators…"})).ok();
+        let mut command = crate::child_env::claude_command();
+        command
+            .args([
+                "-p",
+                &prompt,
+                "--output-format",
+                "json",
+                "--dangerously-skip-permissions",
+                "--model",
+                &selected_model,
+            ])
+            .current_dir(&working_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null());
+        #[cfg(target_os = "windows")]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                app.emit("flow_plan:completed", serde_json::json!({"projectId":project_id,"planId":result_id,"error":error.to_string()})).ok();
+                return;
+            }
+        };
+        ACTIVE_PLANS.lock().insert(project_id, child.id());
+        let output = child.wait_with_output();
+        ACTIVE_PLANS.lock().remove(&project_id);
+        match output {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let proposal = json_value_from_output(&text)
+                    .ok_or_else(|| "Planner did not return a JSON flow".to_string())
+                    .and_then(|value| normalize_flow_proposal(&db::get_db(), project_id, value));
+                match proposal {
+                    Ok(proposal) => {
+                        app.emit("flow_plan:completed", serde_json::json!({"projectId":project_id,"planId":result_id,"proposal":proposal})).ok();
+                    }
+                    Err(error) => {
+                        app.emit("flow_plan:completed", serde_json::json!({"projectId":project_id,"planId":result_id,"error":error,"analysis":text})).ok();
+                    }
+                }
+            }
+            Err(error) => {
+                app.emit("flow_plan:completed", serde_json::json!({"projectId":project_id,"planId":result_id,"error":error.to_string()})).ok();
+            }
+        }
+    });
+    Ok(serde_json::json!({"planId": plan_id, "status":"started"}))
+}
+
+#[tauri::command]
+pub fn approve_flow_plan(
+    app: AppHandle,
+    project_id: i64,
+    proposal: serde_json::Value,
+    start_now: bool,
+) -> Result<serde_json::Value, String> {
+    let db = db::get_db();
+    let mut graph: db::flows::FlowGraph = serde_json::from_value(
+        proposal
+            .get("graph")
+            .cloned()
+            .ok_or("Proposal has no graph")?,
+    )
+    .map_err(|error| error.to_string())?;
+    let structural = crate::services::flows::validate_graph(&db, project_id, &graph);
+    let structural_errors: Vec<_> = structural
+        .errors
+        .into_iter()
+        .filter(|error| !error.contains("missing or inaccessible Flow agent -"))
+        .collect();
+    if !structural_errors.is_empty() {
+        return Err(structural_errors.join("\n"));
+    }
+    let raw_agents = proposal
+        .get("agents")
+        .and_then(|item| item.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let existing_names: std::collections::HashSet<_> =
+        db::flow_agents::list_for_project(&db, project_id)
+            .into_iter()
+            .filter(|agent| agent.project_id == Some(project_id))
+            .map(|agent| agent.name.to_ascii_lowercase())
+            .collect();
+    let mut proposed_names = std::collections::HashSet::new();
+    for raw in &raw_agents {
+        if raw
+            .get("tempId")
+            .and_then(|item| item.as_i64())
+            .unwrap_or(0)
+            >= 0
+        {
+            continue;
+        }
+        let name = raw
+            .get("name")
+            .and_then(|item| item.as_str())
+            .unwrap_or("Flow agent");
+        let normalized = name.trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || existing_names.contains(&normalized)
+            || !proposed_names.insert(normalized)
+        {
+            return Err(format!(
+                "A project Flow agent named ‘{}’ already exists",
+                name.trim()
+            ));
+        }
+    }
+    let mut ids = HashMap::new();
+    let mut created_agent_ids = Vec::new();
+    for raw in raw_agents {
+        let temp = raw
+            .get("tempId")
+            .and_then(|item| item.as_i64())
+            .ok_or("Proposed agent has no temporary ID")?;
+        if temp > 0 {
+            ids.insert(temp, temp);
+            continue;
+        }
+        let name = raw
+            .get("name")
+            .and_then(|item| item.as_str())
+            .unwrap_or("Flow agent");
+        let input =
+            match crate::commands::flow_agents::normalize_input(db::flow_agents::FlowAgentInput {
+                project_id: Some(project_id),
+                name: name.into(),
+                description: raw
+                    .get("description")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("")
+                    .into(),
+                color: raw
+                    .get("color")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("#8B5CF6")
+                    .into(),
+                avatar_seed: name.into(),
+                prompt: raw
+                    .get("prompt")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("")
+                    .into(),
+                model: raw
+                    .get("model")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("sonnet")
+                    .into(),
+                thinking_effort: raw
+                    .get("thinkingEffort")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("medium")
+                    .into(),
+                permission_mode: "inherit".into(),
+                allowed_tools: String::new(),
+                skills: raw
+                    .get("skills")
+                    .and_then(|item| item.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                mcp_servers: raw
+                    .get("mcpServers")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({})),
+                memory: String::new(),
+            }) {
+                Ok(input) => input,
+                Err(error) => {
+                    let conn = db.lock();
+                    for id in &created_agent_ids {
+                        let _ = conn
+                            .execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+                    }
+                    return Err(error);
+                }
+            };
+        let id = match db::flow_agents::create(&db, &input) {
+            Ok(id) => id,
+            Err(error) => {
+                let conn = db.lock();
+                for id in &created_agent_ids {
+                    let _ =
+                        conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+                }
+                return Err(error.to_string());
+            }
+        };
+        created_agent_ids.push(id);
+        ids.insert(temp, id);
+    }
+    for node in &mut graph.nodes {
+        if let Some(id) = ids.get(&node.agent_id) {
+            node.agent_id = *id;
+        }
+    }
+    let input = db::flows::FlowInput {
+        project_id,
+        name: proposal
+            .get("name")
+            .and_then(|item| item.as_str())
+            .unwrap_or("Generated flow")
+            .into(),
+        description: proposal
+            .get("description")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .into(),
+        graph,
+    };
+    let validation = crate::services::flows::validate_graph(&db, project_id, &input.graph);
+    if !validation.is_valid() {
+        let conn = db.lock();
+        for id in &created_agent_ids {
+            let _ = conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+        }
+        return Err(validation.errors.join("\n"));
+    }
+    let id = match db::flows::save(&db, None, &input) {
+        Ok(id) => id,
+        Err(error) => {
+            let conn = db.lock();
+            for id in &created_agent_ids {
+                let _ = conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+            }
+            return Err(error.to_string());
+        }
+    };
+    let Some(flow) = db::flows::get(&db, id) else {
+        let _ = db::flows::delete(&db, id);
+        let conn = db.lock();
+        for id in &created_agent_ids {
+            let _ = conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+        }
+        return Err("Saved flow disappeared".into());
+    };
+    let run = if start_now {
+        let project = pq::get_by_id(&db, project_id).ok_or("Project not found")?;
+        let base = project.pr_base_branch.as_deref().unwrap_or("main");
+        let trunk = crate::claude::runner::sanitize_branch_name(&format!(
+            "trunk/flow/generated-{}",
+            chrono::Utc::now().timestamp_millis()
+        ));
+        match crate::services::flows::start_flow_run(&db, &app, &flow, &trunk, base) {
+            Ok(run) => Some(run),
+            Err(error) => {
+                let _ = db::flows::delete(&db, id);
+                let conn = db.lock();
+                for id in &created_agent_ids {
+                    let _ =
+                        conn.execute("DELETE FROM flow_agents WHERE id=?1", rusqlite::params![id]);
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    Ok(serde_json::json!({"flow":flow,"run":run}))
+}
+
+#[cfg(test)]
+mod flow_plan_tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    fn pool() -> db::DbPool {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        db::schema::create_tables(&connection);
+        db::schema::run_migrations(&connection);
+        let db = Arc::new(Mutex::new(connection));
+        db.lock().execute(
+            "INSERT INTO projects(id,name,slug,working_dir) VALUES(1,'Board','board','/tmp/board')",
+            [],
+        ).unwrap();
+        db
+    }
+
+    #[test]
+    fn json_extraction_handles_fences_prose_wrappers_and_strings_with_braces() {
+        let fenced = "analysis\n```json\n{\"name\":\"one\",\"note\":\"{safe}\"}\n```";
+        assert_eq!(json_value_from_output(fenced).unwrap()["name"], "one");
+        let wrapped = "Before {\"name\":\"two\",\"nodes\":[]} after";
+        assert_eq!(json_value_from_output(wrapped).unwrap()["name"], "two");
+        assert!(json_value_from_output("not json").is_none());
+    }
+
+    #[test]
+    fn flow_prompt_exposes_roster_schema_and_save_before_run_rule() {
+        let db = pool();
+        let agent_id = db::flow_agents::create(
+            &db,
+            &db::flow_agents::FlowAgentInput {
+                project_id: Some(1),
+                name: "Builder".into(),
+                description: "Ships".into(),
+                color: "#fff".into(),
+                avatar_seed: "builder".into(),
+                prompt: "Build".into(),
+                model: "sonnet".into(),
+                thinking_effort: "high".into(),
+                permission_mode: "inherit".into(),
+                allowed_tools: String::new(),
+                skills: vec!["testing".into()],
+                mcp_servers: serde_json::json!({"git":{}}),
+                memory: String::new(),
+            },
+        )
+        .unwrap();
+        let project = pq::get_by_id(&db, 1).unwrap();
+        let prompt = flow_planning_prompt(
+            "Ship a feature",
+            &project,
+            &db::flow_agents::list_for_project(&db, 1),
+        );
+        assert!(prompt.contains(&format!("id {agent_id}: Builder")));
+        assert!(prompt.contains("agentRef"));
+        assert!(prompt.contains("on_failure"));
+        assert!(prompt.contains("does not run"));
+        assert!(prompt.contains("testing"));
+    }
+
+    #[test]
+    fn normalizer_resolves_existing_and_proposed_agents_into_an_editable_graph() {
+        let db = pool();
+        let existing = db::flow_agents::create(
+            &db,
+            &db::flow_agents::FlowAgentInput {
+                project_id: Some(1),
+                name: "Builder".into(),
+                description: String::new(),
+                color: "#fff".into(),
+                avatar_seed: "builder".into(),
+                prompt: "Build".into(),
+                model: "sonnet".into(),
+                thinking_effort: "medium".into(),
+                permission_mode: "inherit".into(),
+                allowed_tools: String::new(),
+                skills: vec![],
+                mcp_servers: serde_json::json!({}),
+                memory: String::new(),
+            },
+        )
+        .unwrap();
+        let raw = serde_json::json!({
+            "name":"Ship", "agents":[
+                {"key":"build","existingAgentId":existing},
+                {"key":"review","name":"Reviewer","prompt":"Review"}
+            ],
+            "nodes":[
+                {"id":"build","kind":"work","agentRef":"build","title":"Build"},
+                {"id":"review","kind":"review","agentRef":"review","title":"Review"}
+            ],
+            "edges":[{"from":"build","to":"review","condition":"on_success"}]
+        });
+        let proposal = normalize_flow_proposal(&db, 1, raw).unwrap();
+        assert_eq!(proposal["graph"]["nodes"][0]["agentId"], existing);
+        assert_eq!(proposal["graph"]["nodes"][1]["agentId"], -1);
+        assert_eq!(proposal["agents"][1]["tempId"], -1);
+    }
+}

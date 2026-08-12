@@ -1,4 +1,5 @@
 use crate::db::attachments::Attachment;
+use crate::db::flow_agents::FlowAgent;
 use crate::db::projects::Project;
 use crate::db::roles::Role;
 use crate::db::snippets::Snippet;
@@ -10,6 +11,12 @@ pub struct ArtifactRef {
     pub title: String,
     pub kind: String,
     pub path: String,
+}
+
+/// A selected skill, reduced to the discovery context needed in the prompt.
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
 }
 
 /// How many referenced documents to name inline before deferring to the tool.
@@ -64,6 +71,8 @@ pub fn build_prompt(
     attachments: &[Attachment],
     artifacts: &[ArtifactRef],
     role: Option<&Role>,
+    flow_agent: Option<&FlowAgent>,
+    agent_skills: &[SkillSummary],
     project_id: i64,
     parent_contexts: &[(String, String)],
     template: Option<&Template>,
@@ -74,7 +83,30 @@ pub fn build_prompt(
     let is_revision = !revisions.is_empty();
     let revision_num = task.revision_count.unwrap_or(revisions.len() as i64);
 
-    if let Some(r) = role {
+    if let Some(agent) = flow_agent {
+        parts.push(format!("## Flow Agent: {}", agent.name));
+        if !agent.description.is_empty() {
+            parts.push(agent.description.clone());
+        }
+        if !agent.prompt.is_empty() {
+            parts.push(agent.prompt.clone());
+        }
+        if !agent_skills.is_empty() {
+            parts.push("\n## Your Skills".into());
+            for skill in agent_skills {
+                if skill.description.is_empty() {
+                    parts.push(format!("- {}", skill.name));
+                } else {
+                    parts.push(format!("- {} — {}", skill.name, skill.description));
+                }
+            }
+        }
+        if !agent.memory.is_empty() {
+            parts.push("\n## Your Memory (persistent)".into());
+            parts.push(agent.memory.clone());
+        }
+        parts.push(String::new());
+    } else if let Some(r) = role {
         if let Some(ref prompt) = r.prompt {
             if !prompt.is_empty() {
                 parts.push(format!("## Role: {}", r.name));
@@ -341,7 +373,102 @@ mod tests {
             "title": "Do the thing",
         }))
         .unwrap();
-        build_prompt(&task, &[], &[], &[], &[], None, 1, &[], None, None, "")
+        build_prompt(
+            &task,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            &[],
+            1,
+            &[],
+            None,
+            None,
+            "",
+        )
+    }
+
+    #[test]
+    fn agentless_prompt_stays_byte_identical() {
+        let fixture = include_str!("testdata/minimal-agentless-prompt.txt");
+        assert_eq!(
+            minimal_prompt(),
+            fixture.strip_suffix('\n').unwrap_or(fixture)
+        );
+    }
+
+    fn flow_agent() -> crate::db::flow_agents::FlowAgent {
+        crate::db::flow_agents::FlowAgent {
+            id: 9,
+            project_id: Some(1),
+            name: "Security reviewer".into(),
+            description: "Finds risky changes".into(),
+            color: "#123456".into(),
+            avatar_seed: "security-reviewer".into(),
+            prompt: "Inspect trust boundaries before approving.".into(),
+            model: "opus".into(),
+            thinking_effort: "high".into(),
+            permission_mode: "inherit".into(),
+            allowed_tools: String::new(),
+            skills: vec!["threat-modeling".into()],
+            mcp_servers: serde_json::json!({}),
+            memory: "The payments service treats webhooks as untrusted input.".into(),
+            memory_updated_at: None,
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn flow_agent_replaces_role_and_injects_skills_and_memory() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "project_id": 1,
+            "title": "Review the payment change",
+        }))
+        .unwrap();
+        let role = Role {
+            id: 4,
+            project_id: None,
+            name: "Legacy reviewer".into(),
+            description: None,
+            prompt: Some("Use the old checklist.".into()),
+            color: None,
+            created_at: None,
+            updated_at: None,
+        };
+        let agent = flow_agent();
+        let skills = vec![SkillSummary {
+            name: "threat-modeling".into(),
+            description: "Map assets, actors, and attack paths.".into(),
+        }];
+
+        let prompt = build_prompt(
+            &task,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(&role),
+            Some(&agent),
+            &skills,
+            1,
+            &[],
+            None,
+            None,
+            "",
+        );
+
+        assert!(prompt.contains("## Flow Agent: Security reviewer"));
+        assert!(prompt.contains("Inspect trust boundaries before approving."));
+        assert!(prompt.contains("## Your Skills"));
+        assert!(prompt.contains("threat-modeling — Map assets, actors, and attack paths."));
+        assert!(prompt.contains("## Your Memory (persistent)"));
+        assert!(prompt.contains("webhooks as untrusted input"));
+        assert!(!prompt.contains("## Role: Legacy reviewer"));
+        assert!(!prompt.contains("Use the old checklist."));
     }
 
     fn artifact_ref(title: &str, kind: &str, path: &str) -> ArtifactRef {

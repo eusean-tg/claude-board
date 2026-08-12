@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod agent_requests;
 pub mod artifact_refs;
 pub mod artifacts;
 pub mod attachments;
@@ -7,6 +8,9 @@ pub mod blockers;
 pub mod custom_models;
 pub mod dependencies;
 pub mod discussion;
+pub mod ext_agents;
+pub mod flow_agents;
+pub mod flows;
 pub mod git_resources;
 pub mod model_catalog;
 pub mod orchestrator;

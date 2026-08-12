@@ -1,6 +1,9 @@
+pub mod agent_inbox;
+pub mod agent_watch;
 pub mod artifact_store;
 pub mod artifacts;
 pub mod blockers;
+pub mod flows;
 pub mod github;
 pub mod github_sync;
 pub mod gsd;

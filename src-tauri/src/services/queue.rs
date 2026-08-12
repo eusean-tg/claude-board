@@ -243,6 +243,20 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
         return;
     }
 
+    // Polling is also a recovery path for flow condition changes that happened
+    // just before a crash or event delivery failure.
+    for run in crate::db::flows::list_runs(db, project_id)
+        .into_iter()
+        .filter(|run| run.status == "active")
+    {
+        let skipped = crate::services::flows::propagate_skips(db, run.group_id);
+        for task_id in skipped {
+            app.emit("task:updated", &tasks::get_by_id(db, task_id))
+                .ok();
+        }
+        crate::services::flows::finish_skipped_group_if_terminal(db, run.group_id);
+    }
+
     let mcp_port = config::load_from_handle(app).port;
 
     // Form chains before starting anything loose, and only when considering the whole
@@ -289,10 +303,14 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
 
     let roots = db::workspaces::list_roots(db, project_id);
     let mut running_by_root = std::collections::HashMap::<Option<i64>, usize>::new();
+    let mut busy_agents = std::collections::HashSet::<(i64, i64)>::new();
     for running_task in all_tasks.iter().filter(|t| {
         t.status.as_deref() == Some(TaskStatus::InProgress.as_str())
             && (runner::is_running(t.id) || runner::is_starting(t.id))
     }) {
+        if let Some((run, node, _)) = crate::db::flows::run_context_for_task(db, running_task.id) {
+            busy_agents.insert((run.id, node.agent_id));
+        }
         let target_ids = db::workspaces::task_target_ids(db, running_task.id);
         for root_id in if target_ids.is_empty() {
             running_task.primary_root_id.into_iter().collect()
@@ -309,6 +327,11 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
             break;
         }
         if runner::is_running(task.id) || runner::is_starting(task.id) {
+            continue;
+        }
+        let agent_key = crate::db::flows::run_context_for_task(db, task.id)
+            .map(|(run, node, _)| (run.id, node.agent_id));
+        if agent_key.is_some_and(|key| busy_agents.contains(&key)) {
             continue;
         }
         let target_ids = db::workspaces::task_target_ids(db, task.id);
@@ -379,6 +402,9 @@ fn start_ready(db: &DbPool, app: &AppHandle, project_id: i64, only_group: Option
             app.emit("task:updated", &val).ok();
         }
         started += 1;
+        if let Some(key) = agent_key {
+            busy_agents.insert(key);
+        }
         for root_id in target_ids {
             *running_by_root.entry(Some(root_id)).or_default() += 1;
         }
@@ -449,7 +475,14 @@ pub fn on_task_completed(db: &DbPool, app: &AppHandle, project_id: i64, task_id:
     // A grouped task finishing unblocks its siblings, and the group must keep going
     // whether or not the project has auto-queue on.
     if let Some(group) = crate::db::task_groups::for_task(db, task_id) {
-        start_group_members(db, app, project_id, group.id);
+        let skipped = crate::services::flows::propagate_skips(db, group.id);
+        for skipped_id in skipped {
+            app.emit("task:updated", &tasks::get_by_id(db, skipped_id))
+                .ok();
+        }
+        if !crate::services::flows::finish_skipped_group_if_terminal(db, group.id) {
+            start_group_members(db, app, project_id, group.id);
+        }
     }
     // A completed task can unblock a child in a different repository group. Carry
     // those explicit runs forward even when project auto-queue is disabled.
@@ -539,6 +572,17 @@ pub fn handle_task_failure(db: &DbPool, app: &AppHandle, project_id: i64, task_i
         })).ok();
         app.emit("task:updated", &tasks::get_by_id(db, task_id))
             .ok();
+
+        if let Some(group) = crate::db::task_groups::for_task(db, task_id) {
+            let skipped = crate::services::flows::propagate_skips(db, group.id);
+            for skipped_id in skipped {
+                app.emit("task:updated", &tasks::get_by_id(db, skipped_id))
+                    .ok();
+            }
+            if !crate::services::flows::finish_skipped_group_if_terminal(db, group.id) {
+                start_group_members(db, app, project_id, group.id);
+            }
+        }
 
         // Circuit breaker: track consecutive failures
         let threshold = project.circuit_breaker_threshold.unwrap_or(0);

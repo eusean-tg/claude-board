@@ -46,7 +46,7 @@ pub fn create_tables(conn: &Connection) {
             started_at DATETIME, completed_at DATETIME,
             work_duration_ms INTEGER DEFAULT 0, last_resumed_at DATETIME,
             commits TEXT DEFAULT '[]', pr_url TEXT, diff_stat TEXT,
-            role_id INTEGER, task_key TEXT DEFAULT '', primary_root_id INTEGER,
+            role_id INTEGER, agent_id INTEGER, task_key TEXT DEFAULT '', primary_root_id INTEGER,
             created_at DATETIME DEFAULT (datetime('now','localtime')),
             updated_at DATETIME DEFAULT (datetime('now','localtime')),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -480,6 +480,10 @@ pub fn create_tables(conn: &Connection) {
     )
     .expect("Failed to create tables");
 
+    ext_agent_tables(conn);
+    flow_agent_tables(conn);
+    flow_tables(conn);
+
     // Indexes
     let indexes = [
         "CREATE INDEX IF NOT EXISTS idx_task_logs_task_id ON task_logs(task_id)",
@@ -526,6 +530,282 @@ pub fn create_tables(conn: &Connection) {
     for idx in indexes {
         conn.execute_batch(idx).ok();
     }
+}
+
+/// Tables behind the Agents view and the attention inbox.
+///
+/// One function called from both [`create_tables`] and [`run_migrations`], rather
+/// than the same DDL written twice: these arrived after the first release, so a
+/// fresh database and an upgraded one have to end up identical, and two copies of
+/// a `CREATE TABLE` drift the moment one of them gains a column.
+///
+/// `ext_` prefixes the agent tables because "agent" already means two other
+/// things here — a running task's child process, and a Claude Code subagent
+/// definition. These rows are neither: they are long-lived processes outside this
+/// app that the board only watches.
+fn ext_agent_tables(conn: &Connection) {
+    conn.execute_batch(
+        "
+        -- A process running outside this app that the board tails and reports on.
+        CREATE TABLE IF NOT EXISTS ext_agents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            -- How the avatar is drawn: a boring-avatars variant plus its seed, so
+            -- renaming an agent does not have to change its face.
+            avatar_variant TEXT DEFAULT 'beam',
+            avatar_seed TEXT DEFAULT '',
+            -- 'file' is tailed with `tail -F`; 'command' is spawned and followed.
+            source_kind TEXT NOT NULL DEFAULT 'file' CHECK(source_kind IN ('file','command')),
+            source TEXT NOT NULL,
+            enabled INTEGER DEFAULT 1,
+            -- Quiet for this long and a working agent is called idle.
+            idle_after_secs INTEGER DEFAULT 45,
+            -- Optional line patterns that sharpen the derived status. Empty means
+            -- 'any output counts as working, nothing else is inferred'.
+            working_pattern TEXT DEFAULT '',
+            error_pattern TEXT DEFAULT '',
+            help_pattern TEXT DEFAULT '',
+            done_pattern TEXT DEFAULT '',
+            -- A line saying the agent produced something for the user to act on —
+            -- a merge request, a report. Unlike the patterns above it does not
+            -- change the agent's status: producing an MR is not a state an agent
+            -- is in, it keeps working. It raises an item in the inbox instead.
+            action_pattern TEXT DEFAULT '',
+            -- Unconstrained, like tasks.status: the legal values live in
+            -- services/agent_watch.rs, and a new one should not need a migration.
+            status TEXT DEFAULT 'offline',
+            last_line TEXT DEFAULT '',
+            last_seen_at DATETIME,
+            -- Retention, per agent: a firehose source must not grow the database
+            -- without bound.
+            max_lines INTEGER DEFAULT 5000,
+            -- The process this agent is currently being tailed by, so a crash or a
+            -- force quit can be cleaned up after at the next launch. Cleared when
+            -- the watch ends normally; a value here on boot means the last run did
+            -- not get to.
+            watch_pid INTEGER,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime'))
+        );
+
+        -- Output lines, plus the status transitions interleaved among them.
+        --
+        -- Transitions live here rather than in their own table so the console
+        -- reads as one chronological story: the overnight narrative is 'working at
+        -- 08:47, asked for help at 08:52', and that only holds if both kinds share
+        -- an ordering.
+        CREATE TABLE IF NOT EXISTS ext_agent_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent_id INTEGER NOT NULL,
+            line TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'line' CHECK(kind IN ('line','status')),
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (agent_id) REFERENCES ext_agents(id) ON DELETE CASCADE
+        );
+
+        -- Something an agent needs the user for, and the conversation that settles it.
+        --
+        -- Deliberately not task_blockers: that table requires a task_id, and the
+        -- callers here have no task — a launchd job, a headless `claude -p` run, a
+        -- watched deployment. The two feed one inbox at the command layer instead.
+        CREATE TABLE IF NOT EXISTS agent_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            -- Set when a registered agent asked; NULL for an ad-hoc caller.
+            agent_id INTEGER,
+            -- Free text so an unregistered caller still has a name to show.
+            agent_name TEXT NOT NULL DEFAULT 'agent',
+            title TEXT NOT NULL DEFAULT '',
+            -- 'question' expects a reply; 'action' expects the user to go and do
+            -- something. Both wait on the user, which is why they share a table,
+            -- but only one of them has an answer.
+            kind TEXT NOT NULL DEFAULT 'question'
+                CHECK(kind IN ('question','action')),
+            -- Where the thing to act on lives. Doubles as the identity of an
+            -- action: the same merge request must not be raised twice.
+            link TEXT DEFAULT '',
+            -- open: waiting on the user. answered: the user has replied.
+            -- closed: the agent is done with it, either way.
+            status TEXT NOT NULL DEFAULT 'open'
+                CHECK(status IN ('open','answered','closed')),
+            -- Bumped whenever either side speaks, so the inbox sorts by liveness
+            -- without joining the message table.
+            last_activity_at DATETIME DEFAULT (datetime('now','localtime')),
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            -- SET NULL, not CASCADE: deleting a watched agent must not delete the
+            -- question it asked, which may still be the reason the user is here.
+            FOREIGN KEY (agent_id) REFERENCES ext_agents(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_request_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('agent','user')),
+            body TEXT NOT NULL,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (request_id) REFERENCES agent_requests(id) ON DELETE CASCADE
+        );
+        ",
+    )
+    .expect("Failed to create ext agent tables");
+
+    // Columns added after these tables first shipped. Guarded the same way the
+    // main migration list is, and kept here rather than there because that list
+    // runs before this function creates the tables — an ALTER against a table that
+    // does not exist yet would be a silent no-op on a fresh database.
+    let added = [
+        (
+            "ext_agents",
+            "action_pattern",
+            "ALTER TABLE ext_agents ADD COLUMN action_pattern TEXT DEFAULT ''",
+        ),
+        (
+            "ext_agents",
+            "watch_pid",
+            "ALTER TABLE ext_agents ADD COLUMN watch_pid INTEGER",
+        ),
+        (
+            "agent_requests",
+            "kind",
+            "ALTER TABLE agent_requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'question'",
+        ),
+        (
+            "agent_requests",
+            "link",
+            "ALTER TABLE agent_requests ADD COLUMN link TEXT DEFAULT ''",
+        ),
+    ];
+    for (table, column, sql) in added {
+        if !col_exists(conn, table, column) {
+            if let Err(e) = conn.execute_batch(sql) {
+                log::error!("adding {table}.{column}: {e}");
+            }
+        }
+    }
+
+    let indexes = [
+        "CREATE INDEX IF NOT EXISTS idx_ext_agent_logs_agent
+            ON ext_agent_logs(agent_id, id)",
+        // Actions are looked up by link to keep the same merge request from being
+        // raised on every cycle that mentions it.
+        "CREATE INDEX IF NOT EXISTS idx_agent_requests_link
+            ON agent_requests(link) WHERE link != ''",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_ext_agents_name ON ext_agents(name)",
+        // The inbox reads open requests newest-first on every render and on every
+        // change event, so it gets its own partial index.
+        "CREATE INDEX IF NOT EXISTS idx_agent_requests_open
+            ON agent_requests(last_activity_at DESC) WHERE status != 'closed'",
+        "CREATE INDEX IF NOT EXISTS idx_agent_request_messages_request
+            ON agent_request_messages(request_id, id)",
+    ];
+    for idx in indexes {
+        conn.execute_batch(idx).ok();
+    }
+}
+
+fn flow_agent_tables(conn: &Connection) {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS flow_agents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            color TEXT NOT NULL DEFAULT '#6B7280',
+            avatar_seed TEXT NOT NULL DEFAULT '',
+            prompt TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT 'sonnet',
+            thinking_effort TEXT NOT NULL DEFAULT 'medium',
+            permission_mode TEXT NOT NULL DEFAULT 'inherit',
+            allowed_tools TEXT NOT NULL DEFAULT '',
+            skills TEXT NOT NULL DEFAULT '[]',
+            mcp_servers TEXT NOT NULL DEFAULT '{}',
+            memory TEXT NOT NULL DEFAULT '',
+            memory_updated_at DATETIME,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_agents_global_name
+            ON flow_agents(name COLLATE NOCASE) WHERE project_id IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_agents_project_name
+            ON flow_agents(project_id, name COLLATE NOCASE) WHERE project_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_flow_agents_project
+            ON flow_agents(project_id, name COLLATE NOCASE);
+        ",
+    )
+    .expect("Failed to create flow agent tables");
+}
+
+fn flow_tables(conn: &Connection) {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS flows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            graph TEXT NOT NULL DEFAULT '{\"nodes\":[],\"edges\":[]}',
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            updated_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_flows_project_name
+            ON flows(project_id, name COLLATE NOCASE);
+
+        CREATE TABLE IF NOT EXISTS flow_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            flow_id INTEGER,
+            project_id INTEGER NOT NULL,
+            group_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            graph_snapshot TEXT NOT NULL,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            started_at DATETIME DEFAULT (datetime('now','localtime')),
+            completed_at DATETIME,
+            FOREIGN KEY(flow_id) REFERENCES flows(id) ON DELETE SET NULL,
+            FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY(group_id) REFERENCES task_groups(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_runs_group ON flow_runs(group_id);
+        CREATE INDEX IF NOT EXISTS idx_flow_runs_project ON flow_runs(project_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS flow_run_nodes (
+            run_id INTEGER NOT NULL,
+            node_id TEXT NOT NULL,
+            task_id INTEGER NOT NULL UNIQUE,
+            agent_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            PRIMARY KEY(run_id, node_id),
+            FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+            FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_flow_run_nodes_run ON flow_run_nodes(run_id);
+
+        CREATE TABLE IF NOT EXISTS flow_agent_sessions (
+            run_id INTEGER NOT NULL,
+            agent_id INTEGER NOT NULL,
+            claude_session_id TEXT,
+            worktree_path TEXT,
+            last_task_id INTEGER,
+            PRIMARY KEY(run_id, agent_id),
+            FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+            FOREIGN KEY(last_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS flow_review_verdicts (
+            reviewer_task_id INTEGER PRIMARY KEY,
+            verdict TEXT NOT NULL,
+            target_task_id INTEGER,
+            feedback TEXT NOT NULL DEFAULT '',
+            blocker_id INTEGER,
+            created_at DATETIME DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY(reviewer_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+            FOREIGN KEY(target_task_id) REFERENCES tasks(id) ON DELETE SET NULL,
+            FOREIGN KEY(blocker_id) REFERENCES task_blockers(id) ON DELETE SET NULL
+        );
+        ",
+    )
+    .expect("Failed to create flow tables");
 }
 
 fn col_exists(conn: &Connection, table: &str, col: &str) -> bool {
@@ -718,6 +998,11 @@ pub fn run_migrations(conn: &Connection) {
             "tasks",
             "role_id",
             "ALTER TABLE tasks ADD COLUMN role_id INTEGER",
+        ),
+        (
+            "tasks",
+            "agent_id",
+            "ALTER TABLE tasks ADD COLUMN agent_id INTEGER",
         ),
         (
             "tasks",
@@ -998,7 +1283,7 @@ pub fn run_migrations(conn: &Connection) {
                         started_at DATETIME, completed_at DATETIME,
                         work_duration_ms INTEGER DEFAULT 0, last_resumed_at DATETIME,
                         commits TEXT DEFAULT '[]', pr_url TEXT, diff_stat TEXT,
-                        role_id INTEGER, task_key TEXT DEFAULT '',
+                        role_id INTEGER, agent_id INTEGER, task_key TEXT DEFAULT '',
                         created_at DATETIME DEFAULT (datetime('now','localtime')),
                         updated_at DATETIME DEFAULT (datetime('now','localtime')),
                         test_report TEXT, depends_on INTEGER, retry_count INTEGER DEFAULT 0,
@@ -1016,7 +1301,7 @@ pub fn run_migrations(conn: &Connection) {
                         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                         total_cost, num_turns, rate_limit_hits, revision_count, model_used,
                         started_at, completed_at, work_duration_ms, last_resumed_at,
-                        commits, pr_url, diff_stat, role_id, task_key,
+                        commits, pr_url, diff_stat, role_id, agent_id, task_key,
                         created_at, updated_at,
                         test_report, depends_on, retry_count,
                         context_summary, parent_task_id, awaiting_subtasks,
@@ -1184,6 +1469,103 @@ pub fn run_migrations(conn: &Connection) {
     // Reshape the artifacts table for explicit saves: no captured_hash or
     // conflict_at, no UNIQUE on a repository path, and a tags column.
     migrate_artifacts_v2(conn);
+
+    // Agents view and attention inbox. Same call as create_tables makes, so an
+    // upgraded database ends up with exactly the fresh-install shape.
+    ext_agent_tables(conn);
+    flow_agent_tables(conn);
+    flow_tables(conn);
+    migrate_flow_history_agent_fks(conn);
+}
+
+fn table_references(conn: &Connection, table: &str, parent: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA foreign_key_list({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(2)) else {
+        return false;
+    };
+    let found = rows.flatten().any(|referenced| referenced == parent);
+    found
+}
+
+/// Remove the agent foreign keys shipped by the first Agent Flows builds.
+///
+/// Run history deliberately keeps the numeric agent identity after an agent is
+/// deleted. SQLite cannot remove a foreign key in place, so upgraded databases
+/// need both history tables rebuilt once. Fresh databases already have the new
+/// shape and return before taking a write lock.
+pub(crate) fn migrate_flow_history_agent_fks(conn: &Connection) {
+    let rebuild_nodes = table_references(conn, "flow_run_nodes", "flow_agents");
+    let rebuild_sessions = table_references(conn, "flow_agent_sessions", "flow_agents");
+    if !rebuild_nodes && !rebuild_sessions {
+        return;
+    }
+
+    let foreign_keys_enabled = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(1)
+        != 0;
+    conn.execute_batch("PRAGMA foreign_keys = OFF").ok();
+    let rebuilt: Result<(), rusqlite::Error> = (|| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        if rebuild_nodes {
+            conn.execute_batch(
+                "
+                CREATE TABLE flow_run_nodes_history_v2 (
+                    run_id INTEGER NOT NULL,
+                    node_id TEXT NOT NULL,
+                    task_id INTEGER NOT NULL UNIQUE,
+                    agent_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    PRIMARY KEY(run_id, node_id),
+                    FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+                    FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                );
+                INSERT INTO flow_run_nodes_history_v2
+                    (run_id, node_id, task_id, agent_id, kind)
+                SELECT run_id, node_id, task_id, agent_id, kind FROM flow_run_nodes;
+                DROP TABLE flow_run_nodes;
+                ALTER TABLE flow_run_nodes_history_v2 RENAME TO flow_run_nodes;
+                CREATE INDEX idx_flow_run_nodes_run ON flow_run_nodes(run_id);
+                ",
+            )?;
+        }
+        if rebuild_sessions {
+            conn.execute_batch(
+                "
+                CREATE TABLE flow_agent_sessions_history_v2 (
+                    run_id INTEGER NOT NULL,
+                    agent_id INTEGER NOT NULL,
+                    claude_session_id TEXT,
+                    worktree_path TEXT,
+                    last_task_id INTEGER,
+                    PRIMARY KEY(run_id, agent_id),
+                    FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+                    FOREIGN KEY(last_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+                );
+                INSERT INTO flow_agent_sessions_history_v2
+                    (run_id, agent_id, claude_session_id, worktree_path, last_task_id)
+                SELECT run_id, agent_id, claude_session_id, worktree_path, last_task_id
+                  FROM flow_agent_sessions;
+                DROP TABLE flow_agent_sessions;
+                ALTER TABLE flow_agent_sessions_history_v2 RENAME TO flow_agent_sessions;
+                ",
+            )?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    })();
+    if let Err(error) = rebuilt {
+        log::error!(
+            "Removing Flow-agent foreign keys from run history failed: {}",
+            error
+        );
+        conn.execute_batch("ROLLBACK").ok();
+    }
+    if foreign_keys_enabled {
+        conn.execute_batch("PRAGMA foreign_keys = ON").ok();
+    }
 }
 
 /// Cuts the `CHECK(status IN (...))` clause out of a `CREATE TABLE` statement,
@@ -2006,6 +2388,87 @@ mod model_migration_tests {
             after_first,
             "a second run must be a no-op"
         );
+    }
+
+    #[test]
+    fn upgraded_flow_history_survives_agent_deletion() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn);
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            INSERT INTO projects (id, name, slug, working_dir)
+                VALUES (1, 'Board', 'board', '/tmp/board');
+            INSERT INTO tasks (id, project_id, title) VALUES (1, 1, 'Build');
+            INSERT INTO task_groups
+                (id, project_id, trunk_branch, base_branch, target_task_id)
+                VALUES (1, 1, 'trunk/flow/1', 'main', 1);
+            INSERT INTO flow_agents (id, project_id, name) VALUES (1, 1, 'Builder');
+            INSERT INTO flows (id, project_id, name) VALUES (1, 1, 'Ship');
+            INSERT INTO flow_runs
+                (id, flow_id, project_id, group_id, graph_snapshot)
+                VALUES (1, 1, 1, 1, '{}');
+            PRAGMA foreign_keys = OFF;
+            DROP TABLE flow_run_nodes;
+            DROP TABLE flow_agent_sessions;
+            CREATE TABLE flow_run_nodes (
+                run_id INTEGER NOT NULL,
+                node_id TEXT NOT NULL,
+                task_id INTEGER NOT NULL UNIQUE,
+                agent_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                PRIMARY KEY(run_id, node_id),
+                FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+                FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT
+            );
+            CREATE INDEX idx_flow_run_nodes_run ON flow_run_nodes(run_id);
+            CREATE TABLE flow_agent_sessions (
+                run_id INTEGER NOT NULL,
+                agent_id INTEGER NOT NULL,
+                claude_session_id TEXT,
+                worktree_path TEXT,
+                last_task_id INTEGER,
+                PRIMARY KEY(run_id, agent_id),
+                FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY(agent_id) REFERENCES flow_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(last_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+            );
+            INSERT INTO flow_run_nodes VALUES (1, 'build', 1, 1, 'work');
+            INSERT INTO flow_agent_sessions VALUES (1, 1, 'session-1', '/tmp/wt', 1);
+            PRAGMA foreign_keys = ON;
+            ",
+        )
+        .unwrap();
+
+        assert!(conn
+            .execute("DELETE FROM flow_agents WHERE id=1", [])
+            .is_err());
+
+        migrate_flow_history_agent_fks(&conn);
+        migrate_flow_history_agent_fks(&conn);
+
+        assert!(!table_references(&conn, "flow_run_nodes", "flow_agents"));
+        assert!(!table_references(
+            &conn,
+            "flow_agent_sessions",
+            "flow_agents"
+        ));
+        conn.execute("DELETE FROM flow_agents WHERE id=1", [])
+            .unwrap();
+        let nodes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM flow_run_nodes", [], |row| row.get(0))
+            .unwrap();
+        let sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM flow_agent_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!((nodes, sessions), (1, 1));
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
     }
 
     #[test]

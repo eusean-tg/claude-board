@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Plus, Pencil, Trash2, Shield, Globe } from 'lucide-react';
+import { Plus, Pencil, Trash2, Shield, Globe, Sparkles } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useTranslation } from '../../i18n/I18nProvider';
 import { useCrudResource } from '../../hooks/useCrudResource';
@@ -7,6 +7,7 @@ import ModalShell from '../../components/ModalShell';
 import EmptyState from '../../components/EmptyState';
 import Spinner from '../../components/Spinner';
 import InlineDeleteConfirm from '../../components/InlineDeleteConfirm';
+import AgentLibraryPanel from '../flows/AgentLibraryPanel';
 
 const ROLE_COLORS = [
   '#6B7280',
@@ -117,7 +118,7 @@ function RoleForm({ role, onSave, onCancel }) {
   );
 }
 
-function RoleItem({ role, onEdit, onDelete, isGlobal }) {
+function RoleItem({ role, onEdit, onDelete, onPromote, isGlobal, promoting }) {
   return (
     <div className="bg-surface-800/50 rounded-lg px-4 py-3 border border-surface-700/50">
       <div className="flex items-center justify-between mb-1">
@@ -128,13 +129,23 @@ function RoleItem({ role, onEdit, onDelete, isGlobal }) {
         </div>
         <div className="flex items-center gap-1">
           <button
+            onClick={() => onPromote(role)}
+            disabled={promoting}
+            aria-label={`Promote ${role.name} to Flow agent`}
+            className="p-1 rounded hover:bg-violet-500/15 text-surface-400 hover:text-violet-300 transition-colors disabled:opacity-50"
+          >
+            <Sparkles size={13} />
+          </button>
+          <button
             onClick={() => onEdit(role)}
+            aria-label={`Edit ${role.name}`}
             className="p-1 rounded hover:bg-surface-700 text-surface-400 hover:text-surface-200 transition-colors"
           >
             <Pencil size={13} />
           </button>
           <button
             onClick={() => onDelete(role.id)}
+            aria-label={`Delete ${role.name}`}
             className="p-1 rounded hover:bg-surface-700 text-surface-400 hover:text-red-400 transition-colors"
           >
             <Trash2 size={13} />
@@ -149,6 +160,10 @@ function RoleItem({ role, onEdit, onDelete, isGlobal }) {
 
 export default function RolesModal({ projectId, projectName, onClose }) {
   const { t } = useTranslation();
+  const [activeTab, setActiveTab] = useState('roles');
+  const [promotingId, setPromotingId] = useState(null);
+  const [promotedAgentId, setPromotedAgentId] = useState(null);
+  const [promotionError, setPromotionError] = useState('');
   const crud = useCrudResource({
     projectId,
     getAll: api.getRoles,
@@ -160,79 +175,148 @@ export default function RolesModal({ projectId, projectName, onClose }) {
   const projectRoles = crud.items.filter((r) => r.project_id !== null);
   const globalRoles = crud.items.filter((r) => r.project_id === null);
 
+  const promote = async (role) => {
+    setPromotingId(role.id);
+    setPromotionError('');
+    try {
+      const agent = await api.promoteRoleToAgent(role.id, projectId);
+      setPromotedAgentId(agent.id);
+      setActiveTab('agents');
+    } catch (cause) {
+      setPromotionError(cause?.message || String(cause));
+    } finally {
+      setPromotingId(null);
+    }
+  };
+
   return (
     <ModalShell
       title={t('roles.title')}
       subtitle={`${projectName} — assign personas to tasks`}
       icon={Shield}
       onClose={onClose}
+      maxWidth="max-w-3xl"
     >
+      <div className="flex border-b border-surface-800 px-5" role="tablist" aria-label="Persona library">
+        {[
+          ['roles', t('roles.title')],
+          ['agents', t('flowAgents.title')],
+        ].map(([value, label]) => (
+          <button
+            key={value}
+            role="tab"
+            aria-selected={activeTab === value}
+            onClick={() => setActiveTab(value)}
+            className={`border-b-2 px-3 py-3 text-xs font-medium transition-colors ${
+              activeTab === value
+                ? 'border-claude text-surface-100'
+                : 'border-transparent text-surface-500 hover:text-surface-300'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       <div className="px-5 py-4 max-h-[70vh] overflow-y-auto">
-        {crud.loading ? (
-          <Spinner />
+        {promotionError && (
+          <div
+            role="alert"
+            className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+          >
+            {promotionError}
+          </div>
+        )}
+        {activeTab === 'agents' ? (
+          <AgentLibraryPanel
+            projectId={projectId}
+            promotedAgentId={promotedAgentId}
+            onPromotionHandled={() => setPromotedAgentId(null)}
+          />
         ) : (
           <>
-            {crud.items.length > 0 && !crud.editing && (
-              <div className="space-y-2 mb-4">
-                {projectRoles.length > 0 && (
-                  <>
-                    <div className="text-[10px] font-semibold text-surface-500 uppercase tracking-wider mb-1">
-                      Project Roles
-                    </div>
-                    {projectRoles.map((r) => (
-                      <RoleItem key={r.id} role={r} onEdit={crud.setEditing} onDelete={crud.setDeleting} />
-                    ))}
-                  </>
+            {crud.loading ? (
+              <Spinner />
+            ) : (
+              <>
+                {crud.items.length > 0 && !crud.editing && (
+                  <div className="space-y-2 mb-4">
+                    {projectRoles.length > 0 && (
+                      <>
+                        <div className="text-[10px] font-semibold text-surface-500 uppercase tracking-wider mb-1">
+                          Project Roles
+                        </div>
+                        {projectRoles.map((r) => (
+                          <RoleItem
+                            key={r.id}
+                            role={r}
+                            onEdit={crud.setEditing}
+                            onDelete={crud.setDeleting}
+                            onPromote={promote}
+                            promoting={promotingId === r.id}
+                          />
+                        ))}
+                      </>
+                    )}
+                    {globalRoles.length > 0 && (
+                      <>
+                        <div
+                          className={`text-[10px] font-semibold text-surface-500 uppercase tracking-wider flex items-center gap-1 ${projectRoles.length > 0 ? 'mt-4 mb-1' : 'mb-1'}`}
+                        >
+                          <Globe size={10} /> Shared Roles
+                        </div>
+                        {globalRoles.map((r) => (
+                          <RoleItem
+                            key={r.id}
+                            role={r}
+                            onEdit={crud.setEditing}
+                            onDelete={crud.setDeleting}
+                            onPromote={promote}
+                            promoting={promotingId === r.id}
+                            isGlobal
+                          />
+                        ))}
+                      </>
+                    )}
+                  </div>
                 )}
-                {globalRoles.length > 0 && (
-                  <>
-                    <div
-                      className={`text-[10px] font-semibold text-surface-500 uppercase tracking-wider flex items-center gap-1 ${projectRoles.length > 0 ? 'mt-4 mb-1' : 'mb-1'}`}
-                    >
-                      <Globe size={10} /> Shared Roles
-                    </div>
-                    {globalRoles.map((r) => (
-                      <RoleItem key={r.id} role={r} onEdit={crud.setEditing} onDelete={crud.setDeleting} isGlobal />
-                    ))}
-                  </>
+
+                {crud.items.length === 0 && !crud.editing && (
+                  <EmptyState
+                    icon={Shield}
+                    title={t('roles.noRoles')}
+                    description="Create roles to define persona for tasks"
+                  />
                 )}
-              </div>
-            )}
 
-            {crud.items.length === 0 && !crud.editing && (
-              <EmptyState
-                icon={Shield}
-                title={t('roles.noRoles')}
-                description="Create roles to define persona for tasks"
-              />
-            )}
+                {crud.editing && (
+                  <div className="bg-surface-800/30 rounded-lg p-4 border border-surface-700/50">
+                    <h3 className="text-xs font-medium text-surface-400 mb-3">
+                      {crud.editing === 'new' ? 'New Role' : `Edit: ${crud.editing.name}`}
+                    </h3>
+                    <RoleForm
+                      role={crud.editing === 'new' ? null : crud.editing}
+                      onSave={crud.handleSave}
+                      onCancel={() => crud.setEditing(null)}
+                    />
+                  </div>
+                )}
 
-            {crud.editing && (
-              <div className="bg-surface-800/30 rounded-lg p-4 border border-surface-700/50">
-                <h3 className="text-xs font-medium text-surface-400 mb-3">
-                  {crud.editing === 'new' ? 'New Role' : `Edit: ${crud.editing.name}`}
-                </h3>
-                <RoleForm
-                  role={crud.editing === 'new' ? null : crud.editing}
-                  onSave={crud.handleSave}
-                  onCancel={() => crud.setEditing(null)}
-                />
-              </div>
-            )}
-
-            {!crud.editing && (
-              <button
-                onClick={() => crud.setEditing('new')}
-                className="w-full flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg border border-dashed border-surface-700 text-xs text-surface-400 hover:text-claude hover:border-claude/50 transition-colors"
-              >
-                <Plus size={14} /> {t('roles.addRole')}
-              </button>
+                {!crud.editing && (
+                  <button
+                    onClick={() => crud.setEditing('new')}
+                    className="w-full flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg border border-dashed border-surface-700 text-xs text-surface-400 hover:text-claude hover:border-claude/50 transition-colors"
+                  >
+                    <Plus size={14} /> {t('roles.addRole')}
+                  </button>
+                )}
+              </>
             )}
           </>
         )}
       </div>
 
-      {crud.deleting && (
+      {activeTab === 'roles' && crud.deleting && (
         <InlineDeleteConfirm
           message="Delete this role? Tasks using it will keep working without role instructions."
           onConfirm={() => crud.handleDelete(crud.deleting)}

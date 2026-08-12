@@ -21,6 +21,9 @@ pub enum TaskStatus {
     /// The agent raised a question it cannot proceed without an answer to.
     #[serde(rename = "blocked")]
     Blocked,
+    /// A grouped conditional node whose incoming path became impossible.
+    #[serde(rename = "skipped")]
+    Skipped,
 }
 
 impl TaskStatus {
@@ -33,6 +36,7 @@ impl TaskStatus {
             Self::Failed => "failed",
             Self::AwaitingApproval => "awaiting_approval",
             Self::Blocked => "blocked",
+            Self::Skipped => "skipped",
         }
     }
 
@@ -45,6 +49,7 @@ impl TaskStatus {
             "failed" => Some(Self::Failed),
             "awaiting_approval" => Some(Self::AwaitingApproval),
             "blocked" => Some(Self::Blocked),
+            "skipped" => Some(Self::Skipped),
             _ => None,
         }
     }
@@ -55,7 +60,7 @@ impl TaskStatus {
 
     /// Whether this is a terminal state (no automatic progression).
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Done | Self::Failed)
+        matches!(self, Self::Done | Self::Failed | Self::Skipped)
     }
 
     /// Whether a runner process is expected in this state.
@@ -116,7 +121,8 @@ pub fn is_valid_transition(from: TaskStatus, to: TaskStatus) -> bool {
         | (InProgress, Blocked)     // agent raised a blocker
         | (Blocked, InProgress)     // answered, or user unblocked
         | (Blocked, Backlog)        // user parks it for later
-        | (Blocked, Failed) // user gives up on it
+        | (Blocked, Failed)         // user gives up on it
+        | (Backlog, Skipped) // conditional path became impossible
     )
 }
 
@@ -131,6 +137,7 @@ pub fn valid_targets(from: TaskStatus) -> Vec<TaskStatus> {
         Failed,
         AwaitingApproval,
         Blocked,
+        Skipped,
     ]
     .into_iter()
     .filter(|to| is_valid_transition(from, *to))
@@ -242,6 +249,7 @@ mod tests {
             "done",
             "failed",
             "awaiting_approval",
+            "skipped",
         ] {
             let status = TaskStatus::from_str(s).unwrap();
             assert_eq!(status.as_str(), s);
@@ -323,6 +331,13 @@ mod tests {
         // treat a missing process as a crash; and the user still has a way out.
         assert!(!TaskStatus::Blocked.expects_runner());
         assert!(!TaskStatus::Blocked.is_terminal());
+    }
+
+    #[test]
+    fn skipped_is_terminal_and_has_no_outgoing_transition() {
+        assert!(TaskStatus::Skipped.is_terminal());
+        assert!(!TaskStatus::Skipped.expects_runner());
+        assert!(valid_targets(TaskStatus::Skipped).is_empty());
     }
 
     /// A project row carrying only the two resolve settings; every other column
